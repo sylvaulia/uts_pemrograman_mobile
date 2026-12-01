@@ -93,6 +93,7 @@ class KulakanShell extends StatefulWidget {
 
 class _KulakanShellState extends State<KulakanShell> {
   int tab = 0;
+  AuthStatus _previousAuthStatus = AuthStatus.restoring;
 
   @override
   void initState() {
@@ -104,7 +105,14 @@ class _KulakanShellState extends State<KulakanShell> {
   void _authChanged() {
     if (!mounted) return;
     setState(() {
-      if (widget.auth.status == AuthStatus.signedIn) splashPassed = true;
+      final nextStatus = widget.auth.status;
+      if (nextStatus == AuthStatus.signedIn) {
+        splashPassed = true;
+        if (_previousAuthStatus == AuthStatus.signedOut) {
+          registering = true;
+        }
+      }
+      _previousAuthStatus = nextStatus;
     });
   }
 
