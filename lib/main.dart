@@ -1,4 +1,8 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
+
+import 'auth/auth_controller.dart';
+import 'widgets/google_button.dart';
 
 void main() => runApp(const KulakanApp());
 
@@ -7,8 +11,27 @@ const muted = Color(0xFF686868);
 const line = Color(0xFFD8D8D8);
 const soft = Color(0xFFF2F2F2);
 
-class KulakanApp extends StatelessWidget {
+class KulakanApp extends StatefulWidget {
   const KulakanApp({super.key});
+
+  @override
+  State<KulakanApp> createState() => _KulakanAppState();
+}
+
+class _KulakanAppState extends State<KulakanApp> {
+  late final AuthController auth;
+
+  @override
+  void initState() {
+    super.initState();
+    auth = AuthController();
+  }
+
+  @override
+  void dispose() {
+    auth.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -28,7 +51,7 @@ class KulakanApp extends StatelessWidget {
         elevation: 0,
       ),
     ),
-    home: const KulakanShell(),
+    home: KulakanShell(auth: auth),
   );
 }
 
@@ -62,14 +85,29 @@ class Debt {
 }
 
 class KulakanShell extends StatefulWidget {
-  const KulakanShell({super.key});
+  const KulakanShell({super.key, required this.auth});
+  final AuthController auth;
   @override
   State<KulakanShell> createState() => _KulakanShellState();
 }
 
 class _KulakanShellState extends State<KulakanShell> {
   int tab = 0;
-  bool loggedIn = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.auth.addListener(_authChanged);
+    widget.auth.restore();
+  }
+
+  void _authChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (widget.auth.status == AuthStatus.signedIn) splashPassed = true;
+    });
+  }
+
   bool splashPassed = false;
   bool registering = false;
   bool monthly = false;
@@ -128,6 +166,7 @@ class _KulakanShellState extends State<KulakanShell> {
     ownerPhone.dispose();
     shopName.dispose();
     shopAddress.dispose();
+    widget.auth.removeListener(_authChanged);
     super.dispose();
   }
 
@@ -143,9 +182,35 @@ class _KulakanShellState extends State<KulakanShell> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.auth.status == AuthStatus.restoring) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (widget.auth.status == AuthStatus.restoreFailed) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  widget.auth.message ?? 'Gagal memulihkan sesi.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                FilledButton(
+                  onPressed: widget.auth.restore,
+                  child: const Text('Coba lagi'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     if (!splashPassed) return _splash();
     if (registering) return _storeInfo();
-    if (!loggedIn) return _login();
+    if (widget.auth.status != AuthStatus.signedIn) return _login();
     final pages = [_home(), _cashier(), _stock(), _debts(), _report()];
     return Scaffold(
       body: SafeArea(child: pages[tab]),
@@ -192,17 +257,39 @@ class _KulakanShellState extends State<KulakanShell> {
         padding: const EdgeInsets.all(24),
         child: Column(
           children: [
-            const Align(alignment: Alignment.topRight, child: Text('09.41  ▮ ▰')),
+            const Align(
+              alignment: Alignment.topRight,
+              child: Text('09.41  ▮ ▰'),
+            ),
             const Spacer(),
             const Icon(Icons.storefront_outlined, size: 58, color: ink),
             const SizedBox(height: 20),
-            const Text('KULAKAN', style: TextStyle(fontSize: 34, fontWeight: FontWeight.w700, letterSpacing: 2)),
+            const Text(
+              'KULAKAN',
+              style: TextStyle(
+                fontSize: 34,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 2,
+              ),
+            ),
             const SizedBox(height: 10),
-            const Text('Kasir, stok, dan catatan utang', style: TextStyle(color: muted, fontSize: 16)),
+            const Text(
+              'Kasir, stok, dan catatan utang',
+              style: TextStyle(color: muted, fontSize: 16),
+            ),
             const Spacer(),
-            SizedBox(width: double.infinity, child: _primary('Mulai', () => setState(() => splashPassed = true))),
+            SizedBox(
+              width: double.infinity,
+              child: _primary(
+                'Mulai',
+                () => setState(() => splashPassed = true),
+              ),
+            ),
             const SizedBox(height: 18),
-            const Text('Teman kelola warung setiap hari.', style: TextStyle(color: muted)),
+            const Text(
+              'Teman kelola warung setiap hari.',
+              style: TextStyle(color: muted),
+            ),
             const SizedBox(height: 16),
           ],
         ),
@@ -239,9 +326,28 @@ class _KulakanShellState extends State<KulakanShell> {
             style: TextStyle(color: muted, fontSize: 17),
           ),
           const SizedBox(height: 28),
-          _outline('Lanjutkan dengan Google', () => _message('Login Google belum terhubung pada demo ini')),
+          _googleLoginButton(),
+          if (widget.auth.message != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              widget.auth.message!,
+              style: const TextStyle(color: Colors.red),
+            ),
+          ],
           const SizedBox(height: 18),
-          const Row(children: [Expanded(child: Divider()), Padding(padding: EdgeInsets.symmetric(horizontal: 12), child: Text('atau masuk dengan email', style: TextStyle(color: muted))), Expanded(child: Divider())]),
+          const Row(
+            children: [
+              Expanded(child: Divider()),
+              Padding(
+                padding: EdgeInsets.symmetric(horizontal: 12),
+                child: Text(
+                  'atau masuk dengan email',
+                  style: TextStyle(color: muted),
+                ),
+              ),
+              Expanded(child: Divider()),
+            ],
+          ),
           const SizedBox(height: 22),
           const Text(
             'Email atau username',
@@ -275,7 +381,12 @@ class _KulakanShellState extends State<KulakanShell> {
             ),
           ),
           const SizedBox(height: 8),
-          _primary('Masuk ke toko', () => setState(() => loggedIn = true)),
+          _primary(
+            'Masuk ke toko',
+            () => _message(
+              'Login email belum tersedia. Silakan gunakan Masuk dengan Google.',
+            ),
+          ),
           const SizedBox(height: 16),
           const SizedBox(height: 12),
           const Center(
@@ -302,41 +413,114 @@ class _KulakanShellState extends State<KulakanShell> {
     ),
   );
 
+  Widget _googleLoginButton() {
+    if (widget.auth.busy) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (kIsWeb) {
+      return FutureBuilder<void>(
+        future: widget.auth.prepareGoogle(),
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return Text('Gagal menyiapkan Google Sign-In: ${snapshot.error}');
+          }
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          return Center(child: buildWebGoogleButton());
+        },
+      );
+    }
+    return SizedBox(
+      width: double.infinity,
+      child: OutlinedButton.icon(
+        onPressed: widget.auth.signInWithGoogle,
+        icon: const Icon(Icons.account_circle_outlined),
+        label: const Text('Lanjutkan dengan Google'),
+        style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(52)),
+      ),
+    );
+  }
+
   Widget _storeInfo() => Scaffold(
-    appBar: AppBar(leading: IconButton(icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => registering = false))),
+    appBar: AppBar(
+      leading: IconButton(
+        icon: const Icon(Icons.arrow_back),
+        onPressed: () => setState(() => registering = false),
+      ),
+    ),
     body: SafeArea(
       child: ListView(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
         children: [
-          const Text('Lengkapi informasi', style: TextStyle(fontSize: 28, fontWeight: FontWeight.w600)),
+          const Text(
+            'Lengkapi informasi',
+            style: TextStyle(fontSize: 28, fontWeight: FontWeight.w600),
+          ),
           const SizedBox(height: 10),
-          const Text('Isi informasi pemilik dan toko untuk mulai menggunakan Kulakan.', style: TextStyle(color: muted, fontSize: 16)),
+          const Text(
+            'Isi informasi pemilik dan toko untuk mulai menggunakan Kulakan.',
+            style: TextStyle(color: muted, fontSize: 16),
+          ),
           const SizedBox(height: 28),
           _formField('Nama pemilik', 'Masukkan nama lengkap', ownerName),
-          _formField('Nomor telepon', 'Masukkan nomor telepon', ownerPhone, type: TextInputType.phone),
+          _formField(
+            'Nomor telepon',
+            'Masukkan nomor telepon',
+            ownerPhone,
+            type: TextInputType.phone,
+          ),
           _formField('Nama toko', 'Contoh: Warung Berkah', shopName),
-          _formField('Alamat toko', 'Masukkan alamat toko', shopAddress, lines: 2),
+          _formField(
+            'Alamat toko',
+            'Masukkan alamat toko',
+            shopAddress,
+            lines: 2,
+          ),
           const SizedBox(height: 12),
-          _primary('Simpan dan mulai', () {
-            setState(() {
-              registering = false;
-              loggedIn = true;
-            });
+          _primary('Simpan dan mulai', () async {
+            if (widget.auth.status != AuthStatus.signedIn) {
+              await widget.auth.signInWithGoogle();
+            }
+            if (widget.auth.status == AuthStatus.signedIn && mounted) {
+              setState(() => registering = false);
+            }
           }),
           const SizedBox(height: 18),
-          const Text('Informasi toko dapat diubah kembali melalui menu pengaturan.', textAlign: TextAlign.center, style: TextStyle(color: muted)),
+          const Text(
+            'Informasi toko dapat diubah kembali melalui menu pengaturan.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: muted),
+          ),
         ],
       ),
     ),
   );
 
-  Widget _formField(String label, String hint, TextEditingController controller, {TextInputType? type, int lines = 1}) => Padding(
+  Widget _formField(
+    String label,
+    String hint,
+    TextEditingController controller, {
+    TextInputType? type,
+    int lines = 1,
+  }) => Padding(
     padding: const EdgeInsets.only(bottom: 18),
-    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(label, style: const TextStyle(fontWeight: FontWeight.w600)),
-      const SizedBox(height: 8),
-      TextField(controller: controller, keyboardType: type, maxLines: lines, decoration: InputDecoration(border: const OutlineInputBorder(), hintText: hint)),
-    ]),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 8),
+        TextField(
+          controller: controller,
+          keyboardType: type,
+          maxLines: lines,
+          decoration: InputDecoration(
+            border: const OutlineInputBorder(),
+            hintText: hint,
+          ),
+        ),
+      ],
+    ),
   );
 
   Widget _home() => ListView(
@@ -1526,8 +1710,8 @@ class _KulakanShellState extends State<KulakanShell> {
     MaterialPageRoute(
       builder: (_) => SettingsPage(
         onLogout: () {
-          setState(() => loggedIn = false);
           Navigator.pop(context);
+          widget.auth.logout();
         },
       ),
     ),
