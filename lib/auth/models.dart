@@ -63,3 +63,45 @@ class ApiException implements Exception {
   @override
   String toString() => 'ApiException($code, $status, $message, $requestId)';
 }
+
+class StoreProfile {
+  const StoreProfile({
+    required this.id,
+    required this.ownerName,
+    required this.phone,
+    required this.storeName,
+    required this.address,
+    required this.version,
+  });
+
+  final String id;
+  final String ownerName;
+  final String phone;
+  final String storeName;
+  final String address;
+  final int version;
+
+  factory StoreProfile.fromJson(Map<String, dynamic> json) => StoreProfile(
+    id: json['id'] as String,
+    ownerName: json['nama_pemilik'] as String,
+    phone: json['no_hp'] as String,
+    storeName: json['nama_toko'] as String,
+    address: json['alamat'] as String,
+    version: json['version'] as int,
+  );
+}
+
+class BusinessProfile {
+  const BusinessProfile({required this.needsOnboarding, this.store});
+
+  final bool needsOnboarding;
+  final StoreProfile? store;
+
+  factory BusinessProfile.fromJson(Map<String, dynamic> json) =>
+      BusinessProfile(
+        needsOnboarding: json['needs_onboarding'] as bool? ?? false,
+        store: json['store'] is Map<String, dynamic>
+            ? StoreProfile.fromJson(json['store'] as Map<String, dynamic>)
+            : null,
+      );
+}

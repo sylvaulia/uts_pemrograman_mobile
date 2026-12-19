@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:http/http.dart' as http;
 
@@ -8,15 +9,27 @@ import 'models.dart';
 import 'token_store.dart';
 
 class ApiClient {
-  ApiClient({required this.tokenStore, http.Client? client, String? baseUrl})
-    : _http = client ?? http.Client(),
-      _baseUrl = baseUrl ?? authApiBaseUrl;
+  ApiClient({
+    required this.tokenStore,
+    http.Client? client,
+    String? baseUrl,
+    String? businessBaseUrl,
+  }) : _http = client ?? http.Client(),
+       _baseUrl = baseUrl ?? authApiBaseUrl,
+       _businessBaseUrl = businessBaseUrl ?? businessApiBaseUrl;
 
   final TokenStore tokenStore;
   final http.Client _http;
   final String _baseUrl;
+  final String _businessBaseUrl;
   static const _timeout = Duration(seconds: 20);
   Future<void>? _refreshing;
+  static final Random _random = Random.secure();
+
+  static String _newIdempotencyKey() => List<int>.generate(
+    16,
+    (_) => _random.nextInt(256),
+  ).map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 
   Future<({AppUser user, Tokens tokens})> loginWithGoogle({
     required String idToken,
@@ -44,9 +57,307 @@ class ApiClient {
     return AppUser.fromJson(data!['user'] as Map<String, dynamic>);
   }
 
+  Future<BusinessProfile> businessMe() async {
+    final data = await authed(
+      (token) =>
+          _send('GET', '/me', baseUrl: _businessBaseUrl, accessToken: token),
+    );
+    return BusinessProfile.fromJson(data!);
+  }
+
+  Future<StoreProfile> saveStoreProfile({
+    required String ownerName,
+    required String phone,
+    required String storeName,
+    required String address,
+    int? version,
+  }) async {
+    final data = await authed(
+      (token) => _send(
+        'PUT',
+        '/stores/me',
+        baseUrl: _businessBaseUrl,
+        accessToken: token,
+        body: {
+          'nama_pemilik': ownerName,
+          'no_hp': phone,
+          'nama_toko': storeName,
+          'alamat': address,
+          if (version != null) 'version': version,
+        },
+        idempotencyKey: _newIdempotencyKey(),
+      ),
+    );
+    return StoreProfile.fromJson(data!);
+  }
+
   Future<void> logout(String refreshToken) async {
     await _send('POST', '/auth/logout', body: {'refresh_token': refreshToken});
   }
+
+  Future<Map<String, dynamic>> getDashboard() async => (await authed(
+    (token) => _send(
+      'GET',
+      '/dashboard',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+    ),
+  ))!;
+
+  Future<List<Map<String, dynamic>>> getProducts() async {
+    final data = await authed(
+      (token) => _send(
+        'GET',
+        '/products?limit=100&page=1',
+        baseUrl: _businessBaseUrl,
+        accessToken: token,
+        allowList: true,
+      ),
+    );
+    return (data!['_items'] as List<dynamic>).cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> getProductByBarcode(String code) async =>
+      (await authed(
+        (token) => _send(
+          'GET',
+          '/products/barcode/${Uri.encodeComponent(code)}',
+          baseUrl: _businessBaseUrl,
+          accessToken: token,
+        ),
+      ))!;
+
+  Future<Map<String, dynamic>> getProduct(String id) async => (await authed(
+    (token) => _send(
+      'GET',
+      '/products/${Uri.encodeComponent(id)}',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+    ),
+  ))!;
+
+  Future<Map<String, dynamic>> setProductActive({
+    required String id,
+    required int version,
+    required bool active,
+  }) async => (await authed(
+    (token) => _send(
+      'PATCH',
+      '/products/${Uri.encodeComponent(id)}/status',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {'is_aktif': active, 'version': version},
+    ),
+  ))!;
+
+  Future<Map<String, dynamic>> updateProduct({
+    required String id,
+    required int version,
+    required String name,
+    required int salePrice,
+    required int costPrice,
+    required String unit,
+    required String kind,
+    required double lowStockLimit,
+    required String? barcode,
+    required bool favorite,
+  }) async => (await authed(
+    (token) => _send(
+      'PUT',
+      '/products/${Uri.encodeComponent(id)}',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {
+        'nama_produk': name,
+        'jenis_barang': kind,
+        'harga_jual': salePrice,
+        'harga_modal': costPrice,
+        'satuan': unit,
+        'barcode': barcode,
+        'batas_stok_menipis': lowStockLimit,
+        'is_favorit': favorite,
+        'version': version,
+      },
+    ),
+  ))!;
+
+  Future<Map<String, dynamic>> createProduct({
+    required String name,
+    required int salePrice,
+    required int costPrice,
+    required String unit,
+    required String kind,
+    required double initialStock,
+    String? barcode,
+  }) async => (await authed(
+    (token) => _send(
+      'POST',
+      '/products',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {
+        'nama_produk': name,
+        'jenis_barang': kind,
+        'harga_jual': salePrice,
+        'harga_modal': costPrice,
+        'satuan': unit,
+        'barcode': barcode,
+        'batas_stok_menipis': 0,
+        'is_favorit': false,
+        'stok_awal': initialStock,
+      },
+      idempotencyKey: _newIdempotencyKey(),
+    ),
+  ))!;
+
+  Future<List<Map<String, dynamic>>> getDebts() async {
+    final data = await authed(
+      (token) => _send(
+        'GET',
+        '/debts?status=semua&limit=100&page=1',
+        baseUrl: _businessBaseUrl,
+        accessToken: token,
+        allowList: true,
+      ),
+    );
+    return (data!['_items'] as List<dynamic>).cast<Map<String, dynamic>>();
+  }
+
+  Future<List<Map<String, dynamic>>> getCustomers() async {
+    final data = await authed(
+      (token) => _send(
+        'GET',
+        '/customers?limit=100&page=1',
+        baseUrl: _businessBaseUrl,
+        accessToken: token,
+        allowList: true,
+      ),
+    );
+    return (data!['_items'] as List<dynamic>).cast<Map<String, dynamic>>();
+  }
+
+  Future<Map<String, dynamic>> createManualDebt({
+    required String customerId,
+    required int amount,
+    required String dueDate,
+  }) async => (await authed(
+    (token) => _send(
+      'POST',
+      '/debts',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {
+        'customer_id': customerId,
+        'nominal': amount,
+        'jatuh_tempo': dueDate,
+      },
+      idempotencyKey: _newIdempotencyKey(),
+    ),
+  ))!;
+
+  Future<Map<String, dynamic>> recordDebtPayment({
+    required String debtId,
+    required int amount,
+  }) async => (await authed(
+    (token) => _send(
+      'POST',
+      '/debts/${Uri.encodeComponent(debtId)}/payments',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {'nominal': amount},
+      idempotencyKey: _newIdempotencyKey(),
+    ),
+  ))!;
+
+  Future<Map<String, dynamic>> getDailyReport({String? date}) async =>
+      (await authed(
+        (token) => _send(
+          'GET',
+          '/reports/daily${date == null ? '' : '?date=$date'}',
+          baseUrl: _businessBaseUrl,
+          accessToken: token,
+        ),
+      ))!;
+
+  Future<Map<String, dynamic>> getMonthlyReport({String? month}) async =>
+      (await authed(
+        (token) => _send(
+          'GET',
+          '/reports/monthly${month == null ? '' : '?month=$month'}',
+          baseUrl: _businessBaseUrl,
+          accessToken: token,
+        ),
+      ))!;
+
+  Future<Map<String, dynamic>> getSalesTrend({int days = 6}) async =>
+      (await authed(
+        (token) => _send(
+          'GET',
+          '/reports/sales-trend?days=$days',
+          baseUrl: _businessBaseUrl,
+          accessToken: token,
+        ),
+      ))!;
+
+  Future<Map<String, dynamic>> createCustomer({
+    required String name,
+    String? phone,
+  }) async => (await authed(
+    (token) => _send(
+      'POST',
+      '/customers',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {'nama': name, 'no_hp': phone},
+      idempotencyKey: _newIdempotencyKey(),
+    ),
+  ))!;
+
+  Future<Map<String, dynamic>> createTransaction({
+    required List<Map<String, dynamic>> items,
+    required int amountReceived,
+    required int expectedTotal,
+    String method = 'tunai',
+    String? customerId,
+    String? dueDate,
+  }) async => (await authed(
+    (token) => _send(
+      'POST',
+      '/transactions',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {
+        'metode_bayar': method,
+        'uang_diterima': amountReceived,
+        'expected_total': expectedTotal,
+        if (customerId != null) 'customer_id': customerId,
+        if (dueDate != null) 'jatuh_tempo': dueDate,
+        'items': items,
+      },
+      idempotencyKey: _newIdempotencyKey(),
+    ),
+  ))!;
+
+  Future<Map<String, dynamic>> createStockMovement({
+    required String productId,
+    required String type,
+    required double quantity,
+    required String reason,
+  }) async => (await authed(
+    (token) => _send(
+      'POST',
+      '/stock-movements',
+      baseUrl: _businessBaseUrl,
+      accessToken: token,
+      body: {
+        'product_id': productId,
+        'tipe': type,
+        'jumlah': quantity,
+        'alasan_sumber': reason,
+      },
+      idempotencyKey: _newIdempotencyKey(),
+    ),
+  ))!;
 
   Future<Map<String, dynamic>?> authed(
     Future<Map<String, dynamic>?> Function(String? token) send,
@@ -97,12 +408,20 @@ class ApiClient {
     String path, {
     Map<String, dynamic>? body,
     String? accessToken,
+    String? baseUrl,
+    bool allowList = false,
+    String? idempotencyKey,
   }) async {
-    final request = http.Request(method, Uri.parse('$_baseUrl$path'))
-      ..headers['Accept'] = 'application/json';
+    final request = http.Request(
+      method,
+      Uri.parse('${baseUrl ?? _baseUrl}$path'),
+    )..headers['Accept'] = 'application/json';
     if (body != null) {
       request.headers['Content-Type'] = 'application/json';
       request.body = jsonEncode(body);
+    }
+    if (idempotencyKey != null) {
+      request.headers['Idempotency-Key'] = idempotencyKey;
     }
     if (accessToken != null) {
       request.headers['Authorization'] = 'Bearer $accessToken';
@@ -131,6 +450,7 @@ class ApiClient {
     if (response.statusCode >= 200 && response.statusCode < 300) {
       final data = json?['data'];
       if (data is Map<String, dynamic>) return data;
+      if (allowList && data is List<dynamic>) return {'_items': data};
       throw ApiException(
         code: 'BAD_RESPONSE',
         message: 'Respons server tidak dikenali.',

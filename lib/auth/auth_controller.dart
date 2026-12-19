@@ -20,6 +20,8 @@ class AuthController extends ChangeNotifier {
   late final ApiClient api;
   AuthStatus status = AuthStatus.restoring;
   AppUser? user;
+  StoreProfile? store;
+  bool needsOnboarding = false;
   bool busy = false;
   String? message;
   Future<void>? _googleInitialization;
@@ -61,6 +63,10 @@ class AuthController extends ChangeNotifier {
     status = next;
     user = signedInUser;
     message = errorMessage;
+    if (next != AuthStatus.signedIn) {
+      store = null;
+      needsOnboarding = false;
+    }
     notifyListeners();
   }
 
@@ -72,7 +78,11 @@ class AuthController extends ChangeNotifier {
         return;
       }
       await api.refreshOnce();
-      _set(AuthStatus.signedIn, signedInUser: await api.me());
+      final restoredUser = await api.me();
+      final businessProfile = await api.businessMe();
+      store = businessProfile.store;
+      needsOnboarding = businessProfile.needsOnboarding;
+      _set(AuthStatus.signedIn, signedInUser: restoredUser);
     } on ApiException catch (error) {
       await _handleSessionError(error);
     } catch (error) {
@@ -149,7 +159,36 @@ class AuthController extends ChangeNotifier {
           : 'Flutter ${defaultTargetPlatform.name}',
     );
     await tokens.save(result.tokens);
+    final businessProfile = await api.businessMe();
+    store = businessProfile.store;
+    needsOnboarding = businessProfile.needsOnboarding;
     _set(AuthStatus.signedIn, signedInUser: result.user);
+  }
+
+  Future<void> completeStoreSetup({
+    required String ownerName,
+    required String phone,
+    required String storeName,
+    required String address,
+  }) async {
+    if (busy || status != AuthStatus.signedIn) return;
+    busy = true;
+    message = null;
+    notifyListeners();
+    try {
+      store = await api.saveStoreProfile(
+        ownerName: ownerName,
+        phone: phone,
+        storeName: storeName,
+        address: address,
+      );
+      needsOnboarding = false;
+    } catch (error) {
+      _handleLoginError(error);
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
   }
 
   void _handleLoginError(Object error) {
