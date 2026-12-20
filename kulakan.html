@@ -40,7 +40,7 @@
   const total=()=>Object.entries(state.cart).reduce((s,[i,q])=>s+state.products[Number(i)].price*q,0);
   const persist=()=>{localStorage.setItem('kulakan-demo',JSON.stringify(state));};
   const status=()=>'<div class="status"><span>09.41</span><span>▮▮　◉　▰</span></div>';
-  const head=(title,sub='')=>`<header class="top"><div><h1>${esc(title)}</h1><div class="sub">${esc(sub)}</div></div><button class="icon" data-action="settings" aria-label="Pengaturan">⚙</button></header>`;
+  const head=(title,sub='')=>`<header class="top"><div><h1>${esc(title)}</h1><div class="sub">${esc(sub)}</div></div><div style="display:flex;gap:10px"><button class="icon" data-action="notifications" aria-label="Notifikasi">🔔</button><button class="icon" data-action="settings" aria-label="Pengaturan">⚙</button></div></header>`;
   const btn=(label,action,kind='')=>`<button class="button ${kind}" data-action="${action}">${label}</button>`;
   const info=(text,icon='ⓘ')=>`<div class="info"><b>${icon}</b>　${text}</div>`;
   const nav=()=>`<nav class="nav">${[['home','⌂','Beranda'],['cashier','▱','Kasir'],['stock','⬡','Stok'],['debts','▤','Utang'],['report','▥','Laporan']].map(([id,ico,label])=>`<button data-tab="${id}" class="${state.tab===id?'active':''}"><span class="ico">${ico}</span>${label}</button>`).join('')}</nav>`;
@@ -62,6 +62,10 @@
   function finish(){let sum=total();if(!sum)return;if(state.payment==='Tunai'&&state.cash<sum){toast('Uang diterima belum cukup.');return;}for(const [i,q]of Object.entries(state.cart))state.products[Number(i)].stock=Math.max(0,state.products[Number(i)].stock-q);if(state.payment==='Catat utang'){let d=state.debts.find(x=>x.name===(document.getElementById('customer')?.value||state.debts[0]?.name));if(d)d.balance+=sum;}state.sales+=sum;state.transactions++;state.cart={};state.tab='home';state.screen='app';persist();render();toast('Transaksi tersimpan. Terima kasih!');}
   app.addEventListener('input',e=>{if(e.target.id==='search'){state.search=e.target.value;const pos=e.target.selectionStart;render();const next=document.getElementById('search');next?.focus();next?.setSelectionRange(pos,pos);}if(e.target.id==='cash'){state.cash=Number(e.target.value)||0;render();document.getElementById('cash')?.focus();}});
   app.addEventListener('click',e=>{const b=e.target.closest('button,[data-tab],[data-add],[data-qty],[data-filter],[data-stock-filter],[data-debt-filter],[data-period],[data-payment],[data-debt]');if(!b)return;
+  if(b.dataset.action==='notifications'){
+  alert('Notifikasi Kulakan\n\n• Utang jatuh tempo\n• Stok barang menipis\n• Ringkasan penjualan');
+  return;
+}
     if(b.dataset.tab){state.tab=b.dataset.tab;state.screen='app';state.search='';}
     else if(b.dataset.add!==undefined){state.cart[b.dataset.add]=(state.cart[b.dataset.add]||0)+1;}
     else if(b.dataset.qty!==undefined){let i=b.dataset.qty;state.cart[i]=(state.cart[i]||0)+Number(b.dataset.delta);if(state.cart[i]<=0)delete state.cart[i];}

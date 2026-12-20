@@ -1,12 +1,18 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show FilteringTextInputFormatter, TextInputFormatter;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:file_saver/file_saver.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
+import 'auth/api_client.dart';
 import 'auth/auth_controller.dart';
 import 'auth/models.dart';
 import 'widgets/google_button.dart';
+import 'widgets/transaction_success_page.dart';
 
 void main() => runApp(const KulakanApp());
 
@@ -122,7 +128,7 @@ class Product {
     this.costPrice = 0,
     this.favorite = false,
     this.bulk = false,
-    this.min = 5,
+    this.min = defaultLowStockThreshold,
   });
   final String? id;
   String? barcode;
@@ -137,8 +143,16 @@ class Product {
 }
 
 class Debt {
-  Debt(this.name, this.phone, this.balance, this.due, {this.id});
+  Debt(
+    this.name,
+    this.phone,
+    this.balance,
+    this.due, {
+    this.id,
+    this.customerId,
+  });
   final String? id;
+  final String? customerId;
   final String name;
   final String phone;
   int balance;
@@ -150,6 +164,48 @@ class Customer {
   final String id;
   final String name;
   final String phone;
+}
+
+List<Map<String, dynamic>> buildLiveAlerts({
+  required List<Map<String, dynamic>> products,
+  required List<Map<String, dynamic>> serverNotifications,
+}) {
+  final alerts = <Map<String, dynamic>>[];
+  final activeServerProductIds = serverNotifications
+      .where((item) => item['sudah_teratasi'] != true)
+      .map((item) => item['product_id'])
+      .whereType<String>()
+      .toSet();
+
+  for (final product in products) {
+    final id = product['id'] as String?;
+    final stock = product['stok'] as num?;
+    if (id == null || stock == null || product['is_aktif'] == false) continue;
+    final configuredLimit =
+        (product['batas_stok_menipis'] as num?)?.toDouble() ?? 0;
+    final limit = configuredLimit > 0
+        ? configuredLimit
+        : defaultLowStockThreshold;
+    if (stock > limit || activeServerProductIds.contains(id)) continue;
+    final name = product['nama_produk'] as String? ?? 'Produk';
+    final unit = product['satuan'] as String? ?? '';
+    alerts.add({
+      'id': 'live-stock-$id',
+      '_live_alert': true,
+      'alert_type': 'stock',
+      'level': stock <= 0 ? 'habis' : 'menipis',
+      'judul': stock <= 0 ? 'Stok habis' : 'Stok menipis',
+      'pesan': '$name tersisa $stock $unit (batas minimum $limit $unit).',
+      'product_id': id,
+      'nama_produk': name,
+      'stok': stock,
+      'satuan': unit,
+      'batas_stok_menipis': limit,
+      'is_read': true,
+      'sudah_teratasi': false,
+    });
+  }
+  return alerts;
 }
 
 class KulakanShell extends StatefulWidget {
@@ -178,6 +234,7 @@ class _KulakanShellState extends State<KulakanShell> {
         !_operationalDataLoading;
     if (widget.auth.status != AuthStatus.signedIn) {
       _operationalDataLoaded = false;
+      _unreadNotificationCount = 0;
     }
     setState(() {
       if (widget.auth.status == AuthStatus.signedIn) {
@@ -189,15 +246,19 @@ class _KulakanShellState extends State<KulakanShell> {
         }
       }
     });
-    if (shouldLoadData) _loadOperationalData();
+    if (shouldLoadData) {
+      _loadOperationalData();
+    }
   }
 
   bool _operationalDataLoaded = false;
   bool _operationalDataLoading = false;
+  bool _notificationCountLoading = false;
   Map<String, dynamic> _dashboardData = {};
   Map<String, dynamic> _dailyReport = {};
   Map<String, dynamic> _monthlyReport = {};
   Map<String, dynamic> _salesTrend = {};
+  int _unreadNotificationCount = 0;
   bool splashPassed = false;
   bool registering = false;
   bool monthly = false;
@@ -211,27 +272,15 @@ class _KulakanShellState extends State<KulakanShell> {
   final ownerPhone = TextEditingController();
   final shopName = TextEditingController();
   final shopAddress = TextEditingController();
-  final products = <Product>[
-    Product('Beras medium', 14000, 'kg', 18, favorite: true, bulk: true),
-    Product('Gula pasir', 15000, 'kg', 10, favorite: true, bulk: true),
-    Product('Minyak goreng', 18000, 'botol', 3, min: 5),
-    Product('Mi instan', 3500, 'bungkus', 8, min: 10),
-    Product('Telur ayam', 28000, 'kg', 12, bulk: true),
-    Product('Kopi sachet', 2000, 'sachet', 35),
-  ];
+  final products = <Product>[];
   final cart = <Product, double>{};
-  final debts = <Debt>[
-    Debt('Bu Siti', '0813 1111 2233', 125000, 'Hari ini'),
-    Debt('Pak Budi', '0813 2222 3344', 85000, '7 hari lagi'),
-    Debt('Bu Rina', '0813 3333 4455', 75000, '4 hari lagi'),
-    Debt('Pak Agus', '0813 4444 5566', 40000, '6 hari lagi'),
-  ];
+  final debts = <Debt>[];
   final customers = <Customer>[];
   String? checkoutCustomerId;
   DateTime checkoutDueDate = DateTime.now();
-  int transactions = 12;
-  int todaySales = 486000;
-  int recentTotal = 43000;
+  int transactions = 0;
+  int todaySales = 0;
+  Map<String, dynamic>? _latestTransaction;
 
   Future<void> _loadOperationalData() async {
     if (_operationalDataLoading || widget.auth.status != AuthStatus.signedIn) {
@@ -244,14 +293,19 @@ class _KulakanShellState extends State<KulakanShell> {
         widget.auth.api.getProducts(),
         widget.auth.api.getDebts(),
         widget.auth.api.getCustomers(),
+        widget.auth.api.getTransactions(limit: 1),
       ]);
       final dashboard = results[0] as Map<String, dynamic>;
       final productRows = results[1] as List<Map<String, dynamic>>;
       final debtRows = results[2] as List<Map<String, dynamic>>;
       final customerRows = results[3] as List<Map<String, dynamic>>;
+      final recentTransactions = results[4] as List<Map<String, dynamic>>;
       if (!mounted) return;
       setState(() {
         _dashboardData = dashboard;
+        _latestTransaction = recentTransactions.isEmpty
+            ? null
+            : recentTransactions.first;
         products
           ..clear()
           ..addAll(
@@ -283,6 +337,7 @@ class _KulakanShellState extends State<KulakanShell> {
                     ? 'Hari ini'
                     : row['jatuh_tempo'] as String,
                 id: row['id'] as String,
+                customerId: customer['id'] as String?,
               );
             }),
           );
@@ -306,6 +361,7 @@ class _KulakanShellState extends State<KulakanShell> {
         _operationalDataLoaded = true;
       });
       await _loadReportData();
+      await _loadUnreadNotificationCount();
     } catch (error) {
       _operationalDataLoaded = true;
       if (mounted) _message('Gagal memuat data toko dari API: $error');
@@ -323,9 +379,9 @@ class _KulakanShellState extends State<KulakanShell> {
       ]);
       if (!mounted) return;
       setState(() {
-        _dailyReport = results[0] as Map<String, dynamic>;
-        _monthlyReport = results[1] as Map<String, dynamic>;
-        _salesTrend = results[2] as Map<String, dynamic>;
+        _dailyReport = results[0];
+        _monthlyReport = results[1];
+        _salesTrend = results[2];
       });
     } catch (error) {
       if (mounted) _message('Gagal memuat laporan dari API: $error');
@@ -338,6 +394,8 @@ class _KulakanShellState extends State<KulakanShell> {
   );
   Map<String, dynamic> get _dashboardSummary =>
       (_dashboardData['ringkasan'] as Map<String, dynamic>?) ?? {};
+  List<Product> get lowStockProducts =>
+      products.where((product) => product.stock <= product.min).toList();
   int get itemCount => cart.length;
   int get received =>
       int.tryParse(cash.text.replaceAll(RegExp(r'\D'), '')) ?? 0;
@@ -350,6 +408,13 @@ class _KulakanShellState extends State<KulakanShell> {
       if (left > 0 && left % 3 == 0) out.write('.');
     }
     return 'Rp${out.toString()}';
+  }
+
+  String _transactionTime(String? value) {
+    final date = DateTime.tryParse(value ?? '');
+    if (date == null) return '-';
+    final local = date.toLocal();
+    return '${local.day.toString().padLeft(2, '0')}/${local.month.toString().padLeft(2, '0')} ${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
   }
 
   @override
@@ -375,20 +440,18 @@ class _KulakanShellState extends State<KulakanShell> {
   });
 
   Future<void> _editCartQuantity(Product product) async {
-    final quantity = await Navigator.of(context).push<double>(
-      MaterialPageRoute<double>(
-        builder: (_) => QuantityEditPage(
-          name: product.name,
-          unit: product.unit,
-          current: cart[product] ?? 0,
-          stock: product.stock,
-          bulk: product.bulk,
-        ),
+    final route = MaterialPageRoute<double>(
+      builder: (_) => QuantityEditPage(
+        name: product.name,
+        unit: product.unit,
+        current: cart[product] ?? 0,
+        stock: product.stock,
+        bulk: product.bulk,
       ),
     );
+    final quantity = await Navigator.of(context).push<double>(route);
+    await route.completed;
     if (quantity == null || !mounted) return;
-    await Future<void>.delayed(const Duration(milliseconds: 350));
-    if (!mounted) return;
     setState(() {
       if (quantity == 0) {
         cart.remove(product);
@@ -808,6 +871,7 @@ class _KulakanShellState extends State<KulakanShell> {
         'Ringkasan toko hari ini',
         Icons.settings_outlined,
         () => _settings(),
+        showNotifications: true,
       ),
       const SizedBox(height: 18),
       Text(
@@ -873,10 +937,12 @@ class _KulakanShellState extends State<KulakanShell> {
         ],
       ),
       const SizedBox(height: 16),
-      const InfoBox(
-        icon: Icons.warning_amber_outlined,
-        text: '2 produk menipis · Minyak goreng dan Mi instan. Periksa stok sebelum belanja.',
-      ),
+      if (lowStockProducts.isNotEmpty)
+        InfoBox(
+          icon: Icons.warning_amber_outlined,
+          text:
+              '${lowStockProducts.length} produk menipis · ${lowStockProducts.take(2).map((product) => product.name).join(' dan ')}. Periksa stok sebelum belanja.',
+        ),
       const SizedBox(height: 20),
       _sectionTitle(
         'Pengingat utang',
@@ -895,20 +961,45 @@ class _KulakanShellState extends State<KulakanShell> {
       _sectionTitle(
         'Transaksi terakhir',
         'Riwayat',
-        () => _message('Riwayat transaksi toko'),
-      ),
-      ListTile(
-        contentPadding: EdgeInsets.zero,
-        title: const Text(
-          '#TRX-241026-012',
-          style: TextStyle(fontWeight: FontWeight.bold),
-        ),
-        subtitle: const Text('09.41 · 2 jenis produk · Tunai'),
-        trailing: Text(
-          money(recentTotal),
-          style: const TextStyle(fontWeight: FontWeight.bold),
+        () => Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => TransactionHistoryPage(
+              api: widget.auth.api,
+              formatMoney: money,
+            ),
+          ),
         ),
       ),
+      if (_latestTransaction != null)
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => TransactionHistoryPage(
+                api: widget.auth.api,
+                formatMoney: money,
+                initialTransactionId: _latestTransaction!['id'] as String?,
+              ),
+            ),
+          ),
+          title: Text(
+            '#${_latestTransaction!['no_transaksi']}',
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+          subtitle: Text(
+            '${_transactionTime(_latestTransaction!['created_at'] as String?)} · ${_latestTransaction!['jumlah_jenis_produk'] ?? 0} jenis produk · ${_latestTransaction!['metode_bayar'] == 'utang' ? 'Utang' : 'Tunai'}',
+          ),
+          trailing: Text(
+            money((_latestTransaction!['total'] as num?) ?? 0),
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+        )
+      else
+        const ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: Text('Belum ada transaksi.'),
+          subtitle: Text('Transaksi yang tersimpan akan tampil di sini.'),
+        ),
     ],
   );
 
@@ -1011,9 +1102,55 @@ class _KulakanShellState extends State<KulakanShell> {
                   padding: const EdgeInsets.only(top: 16, bottom: 22),
                   child: _primary(
                     'Lanjut pembayaran · ${money(total)}',
-                    () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(builder: (_) => _checkout()),
-                    ),
+                    () async {
+                      final route = MaterialPageRoute<Map<String, dynamic>>(
+                        builder: (_) => _checkout(),
+                      );
+                      final receipt = await Navigator.of(context)
+                          .push<Map<String, dynamic>>(route);
+                      await route.completed;
+                      if (!mounted || receipt == null) return;
+                      final stockChanges = cart.entries.map((entry) {
+                        final product = entry.key;
+                        final after = product.stock - entry.value;
+                        return TransactionStockChange(
+                          productName: product.name,
+                          before: product.stock,
+                          after: after < 0 ? 0 : after,
+                          unit: product.unit,
+                        );
+                      }).toList();
+                      setState(() {
+                        cart.clear();
+                        tab = 0;
+                        _operationalDataLoaded = false;
+                      });
+                      final successRoute = MaterialPageRoute<String>(
+                        builder: (_) => TransactionSuccessPage(
+                          receipt: receipt,
+                          stockChanges: stockChanges,
+                          formatMoney: money,
+                        ),
+                      );
+                      final nextStep = await Navigator.of(context)
+                          .push<String>(successRoute);
+                      await successRoute.completed;
+                      if (!mounted) return;
+                      await _loadOperationalData();
+                      if (!mounted) return;
+                      if (nextStep == 'new') {
+                        setState(() => tab = 1);
+                      } else if (nextStep == 'history') {
+                        await Navigator.of(context).push<void>(
+                          MaterialPageRoute<void>(
+                            builder: (_) => TransactionHistoryPage(
+                              api: widget.auth.api,
+                              formatMoney: money,
+                            ),
+                          ),
+                        );
+                      }
+                    },
                   ),
                 ),
             ],
@@ -1558,7 +1695,7 @@ class _KulakanShellState extends State<KulakanShell> {
               onChanged: (_) => setCheckoutState(() {}),
               decoration: InputDecoration(
                 border: const OutlineInputBorder(),
-                prefixText: 'Rp',
+                prefixText: 'Rp ',
                 hintText: '0',
                 helperText:
                     'Ketik angka saja; titik ribuan ditambahkan otomatis.',
@@ -1690,7 +1827,7 @@ class _KulakanShellState extends State<KulakanShell> {
       return;
     }
     try {
-      await widget.auth.api.createTransaction(
+      final receipt = await widget.auth.api.createTransaction(
         items: cart.entries
             .map(
               (entry) => {'product_id': entry.key.id!, 'jumlah': entry.value},
@@ -1703,19 +1840,7 @@ class _KulakanShellState extends State<KulakanShell> {
         dueDate: paymentMethod == 'Tunai' ? null : _dateOnly(checkoutDueDate),
       );
       if (!mounted) return;
-      setState(() {
-        recentTotal = total;
-        cart.clear();
-        tab = 0;
-        _operationalDataLoaded = false;
-      });
-      Navigator.pop(context);
-      await _loadOperationalData();
-      _message(
-        paymentMethod == 'Tunai'
-            ? 'Transaksi berhasil disimpan ke API.'
-            : 'Transaksi berhasil dicatat sebagai utang.',
-      );
+      Navigator.pop(context, receipt);
     } catch (error) {
       _message('Transaksi gagal disimpan: $error');
     }
@@ -1725,8 +1850,9 @@ class _KulakanShellState extends State<KulakanShell> {
     String title,
     String subtitle,
     IconData icon,
-    VoidCallback action,
-  ) => Container(
+    VoidCallback action, {
+    bool showNotifications = false,
+  }) => Container(
     padding: const EdgeInsets.fromLTRB(0, 8, 0, 14),
     decoration: const BoxDecoration(
       border: Border(bottom: BorderSide(color: line)),
@@ -1743,7 +1869,25 @@ class _KulakanShellState extends State<KulakanShell> {
             ],
           ),
         ),
-        IconButton(onPressed: action, icon: Icon(icon)),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showNotifications)
+              IconButton(
+                onPressed: () => _notifications(),
+                icon: Badge(
+                  isLabelVisible: _unreadNotificationCount > 0,
+                  label: Text(
+                    _unreadNotificationCount > 99
+                        ? '99+'
+                        : '$_unreadNotificationCount',
+                  ),
+                  child: const Icon(Icons.notifications_none),
+                ),
+              ),
+            IconButton(onPressed: action, icon: Icon(icon)),
+          ],
+        ),
       ],
     ),
   );
@@ -1851,9 +1995,11 @@ class _KulakanShellState extends State<KulakanShell> {
   );
 
   Future<void> _barcodeDialog() async {
-    final scannedValue = await Navigator.of(context).push<String>(
-      MaterialPageRoute<String>(builder: (_) => const BarcodeScannerPage()),
+    final route = MaterialPageRoute<String>(
+      builder: (_) => const BarcodeScannerPage(),
     );
+    final scannedValue = await Navigator.of(context).push<String>(route);
+    await route.completed;
     if (scannedValue == null || !mounted) return;
     final code = scannedValue.trim();
     final uri = Uri.tryParse(code);
@@ -1985,172 +2131,52 @@ class _KulakanShellState extends State<KulakanShell> {
   }
 
   Future<void> _addProduct({String? initialBarcode}) async {
-    final name = TextEditingController();
-    final price = TextEditingController();
-    final costPrice = TextEditingController();
-    final initialStock = TextEditingController(text: '0');
-    final barcodeValue = TextEditingController(text: initialBarcode ?? '');
-    var kind = 'kemasan';
-    var unit = 'pcs';
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('Tambah produk'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: name,
-                  decoration: const InputDecoration(labelText: 'Nama produk'),
-                ),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  value: kind,
-                  decoration: const InputDecoration(labelText: 'Jenis barang'),
-                  items: const [
-                    DropdownMenuItem(value: 'kemasan', child: Text('Kemasan')),
-                    DropdownMenuItem(value: 'curah', child: Text('Curah')),
-                  ],
-                  onChanged: (value) {
-                    if (value == null) return;
-                    setDialogState(() {
-                      kind = value;
-                      unit = value == 'curah' ? 'kg' : 'pcs';
-                    });
-                  },
-                ),
-                const SizedBox(height: 12),
-                DropdownButtonFormField<String>(
-                  value: unit,
-                  decoration: const InputDecoration(labelText: 'Satuan'),
-                  items:
-                      (kind == 'curah'
-                              ? const ['kg', 'liter']
-                              : const ['pcs', 'botol', 'bungkus', 'kotak'])
-                          .map(
-                            (value) => DropdownMenuItem(
-                              value: value,
-                              child: Text(value),
-                            ),
-                          )
-                          .toList(),
-                  onChanged: (value) {
-                    if (value != null) setDialogState(() => unit = value);
-                  },
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: barcodeValue,
-                  decoration: const InputDecoration(
-                    labelText: 'Barcode (opsional)',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: price,
-                  keyboardType: TextInputType.number,
-                  decoration: InputDecoration(
-                    labelText: 'Harga jual per $unit',
-                  ),
-                ),
-                TextField(
-                  controller: costPrice,
-                  keyboardType: TextInputType.number,
-                  decoration: InputDecoration(
-                    labelText: 'Harga modal per $unit',
-                  ),
-                ),
-                TextField(
-                  controller: initialStock,
-                  keyboardType: const TextInputType.numberWithOptions(
-                    decimal: true,
-                  ),
-                  decoration: InputDecoration(labelText: 'Stok awal ($unit)'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Batal'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Simpan'),
-            ),
-          ],
+    final route = MaterialPageRoute<Map<String, dynamic>>(
+      builder: (_) => ProductCreatePage(
+        api: widget.auth.api,
+        formatMoney: money,
+        initialBarcode: initialBarcode,
+        scanBarcode: _scanProductBarcode,
+      ),
+    );
+    final row = await Navigator.of(context).push<Map<String, dynamic>>(route);
+    await route.completed;
+    if (row == null || !mounted) return;
+    setState(
+      () => products.add(
+        Product(
+          row['nama_produk'] as String,
+          (row['harga_jual'] as num).round(),
+          row['satuan'] as String,
+          (row['stok'] as num).toDouble(),
+          id: row['id'] as String,
+          barcode: row['barcode'] as String?,
+          costPrice: (row['harga_modal'] as num).round(),
+          favorite: row['is_favorit'] as bool? ?? false,
+          bulk: row['jenis_barang'] == 'curah',
+          min: (row['batas_stok_menipis'] as num).toDouble(),
         ),
       ),
     );
-    if (ok != true) {
-      name.dispose();
-      price.dispose();
-      costPrice.dispose();
-      initialStock.dispose();
-      barcodeValue.dispose();
-      return;
-    }
-    final sale = int.tryParse(price.text);
-    final cost = int.tryParse(costPrice.text);
-    final stock = double.tryParse(initialStock.text.replaceAll(',', '.'));
-    if (name.text.trim().isEmpty ||
-        sale == null ||
-        cost == null ||
-        stock == null ||
-        stock < 0 ||
-        (kind == 'kemasan' && stock % 1 != 0)) {
-      name.dispose();
-      price.dispose();
-      costPrice.dispose();
-      initialStock.dispose();
-      barcodeValue.dispose();
+    _message('Produk berhasil disimpan ke API.');
+  }
+
+  Future<String?> _scanProductBarcode() async {
+    final route = MaterialPageRoute<String>(
+      builder: (_) => const BarcodeScannerPage(),
+    );
+    final scannedValue = await Navigator.of(context).push<String>(route);
+    await route.completed;
+    if (scannedValue == null || !mounted) return null;
+    final code = scannedValue.trim();
+    final uri = Uri.tryParse(code);
+    if (uri != null && (uri.hasScheme || code.contains('/'))) {
       _message(
-        kind == 'kemasan'
-            ? 'Isi data dengan benar. Stok kemasan harus bilangan bulat.'
-            : 'Isi nama, harga, dan stok curah dengan benar.',
+        'Yang terbaca QR/tautan, bukan barcode garis produk. Arahkan kamera ke garis barcode pada kemasan.',
       );
-      return;
+      return null;
     }
-    try {
-      final row = await widget.auth.api.createProduct(
-        name: name.text.trim(),
-        salePrice: sale,
-        costPrice: cost,
-        unit: unit,
-        kind: kind,
-        initialStock: stock,
-        barcode: barcodeValue.text.trim().isEmpty
-            ? null
-            : barcodeValue.text.trim(),
-      );
-      setState(
-        () => products.add(
-          Product(
-            row['nama_produk'] as String,
-            (row['harga_jual'] as num).round(),
-            row['satuan'] as String,
-            (row['stok'] as num).toDouble(),
-            id: row['id'] as String,
-            barcode: row['barcode'] as String?,
-            costPrice: (row['harga_modal'] as num).round(),
-            bulk: row['jenis_barang'] == 'curah',
-            min: (row['batas_stok_menipis'] as num).toDouble(),
-          ),
-        ),
-      );
-      _message('Produk berhasil disimpan ke API.');
-    } catch (error) {
-      _message('Gagal menyimpan produk: $error');
-    } finally {
-      name.dispose();
-      price.dispose();
-      costPrice.dispose();
-      initialStock.dispose();
-      barcodeValue.dispose();
-    }
+    return code;
   }
 
   Future<void> _adjustStock() async {
@@ -2414,43 +2440,243 @@ class _KulakanShellState extends State<KulakanShell> {
   }
 
   Future<void> _debtDetails(Debt d) async {
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      builder: (sheetContext) => Padding(
-        padding: const EdgeInsets.all(24),
-        child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                d.name,
-                style: const TextStyle(
-                  fontSize: 22,
-                  fontWeight: FontWeight.bold,
-                ),
+    if (d.id == null) {
+      _message('Tagihan ini belum tersinkron dengan server.');
+      return;
+    }
+    try {
+      final results = await Future.wait([
+        widget.auth.api.getDebt(d.id!),
+        widget.auth.api.getDebtPayments(debtId: d.id!, limit: 10),
+      ]);
+      if (!mounted) return;
+      final details = results[0] as Map<String, dynamic>;
+      final payments = results[1] as List<Map<String, dynamic>>;
+      final action = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        builder: (sheetContext) => Padding(
+          padding: const EdgeInsets.all(24),
+          child: SafeArea(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    d.name,
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(d.phone, style: const TextStyle(color: muted)),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Total utang ${money((details['nominal'] as num?) ?? 0)}',
+                  ),
+                  Text(
+                    'Sudah dibayar ${money((details['paid_total'] as num?) ?? 0)}',
+                  ),
+                  Text(
+                    'Sisa utang ${money((details['sisa'] as num?) ?? d.balance)}',
+                  ),
+                  Text('Jatuh tempo ${details['jatuh_tempo'] ?? d.due}'),
+                  if (payments.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    const Text(
+                      'Riwayat pembayaran',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    ...payments.map(
+                      (payment) => ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(money((payment['nominal'] as num?) ?? 0)),
+                        subtitle: Text(
+                          '${payment['tanggal_bayar'] ?? 'Tanggal tidak tersedia'} · ${payment['sumber'] ?? 'pembayaran'}',
+                        ),
+                      ),
+                    ),
+                  ] else
+                    const Padding(
+                      padding: EdgeInsets.only(top: 16),
+                      child: Text('Belum ada pembayaran tercatat.'),
+                    ),
+                  if (d.customerId != null) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: () => Navigator.pop(sheetContext, 'customer'),
+                      child: const Text('Detail pelanggan'),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  _primary(
+                    'Catat cicilan',
+                    () => Navigator.pop(sheetContext, 'installment'),
+                  ),
+                  const SizedBox(height: 10),
+                  const OutlinedButton(
+                    onPressed: null,
+                    child: Text('Pengingat otomatis belum tersedia'),
+                  ),
+                ],
               ),
-              Text(d.phone, style: const TextStyle(color: muted)),
-              const SizedBox(height: 16),
-              Text('Sisa utang ${money(d.balance)}'),
-              const SizedBox(height: 16),
-              _primary(
-                'Catat cicilan',
-                () => Navigator.pop(sheetContext, 'installment'),
-              ),
-              const SizedBox(height: 10),
-              const OutlinedButton(
-                onPressed: null,
-                child: Text('Pengingat otomatis belum tersedia'),
-              ),
-            ],
+            ),
           ),
         ),
+      );
+      if (action == 'installment' && mounted) {
+        await _addInstallment(d);
+      } else if (action == 'customer' && mounted && d.customerId != null) {
+        await _customerDetails(d.customerId!);
+      }
+    } catch (error) {
+      if (mounted) _message('Gagal memuat detail tagihan: $error');
+    }
+  }
+
+  Future<void> _customerDetails(String customerId) async {
+    try {
+      final results = await Future.wait([
+        widget.auth.api.getCustomer(customerId),
+        widget.auth.api.getDebtPayments(customerId: customerId, limit: 10),
+      ]);
+      if (!mounted) return;
+      final customer = results[0] as Map<String, dynamic>;
+      final payments = results[1] as List<Map<String, dynamic>>;
+      final action = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        builder: (sheetContext) => Padding(
+          padding: const EdgeInsets.all(24),
+          child: SafeArea(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    customer['nama'] as String? ?? 'Pelanggan',
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    customer['no_hp'] as String? ?? 'Nomor HP belum diisi',
+                    style: const TextStyle(color: muted),
+                  ),
+                  if ((customer['alamat'] as String?)?.isNotEmpty == true)
+                    Text(customer['alamat'] as String),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Sisa utang ${money((customer['total_sisa_utang'] as num?) ?? 0)}',
+                  ),
+                  Text(
+                    'Tagihan aktif ${customer['jumlah_tagihan_aktif'] ?? 0}',
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Riwayat pembayaran',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  if (payments.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Text('Belum ada pembayaran tercatat.'),
+                    )
+                  else
+                    ...payments.map(
+                      (payment) => ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(money((payment['nominal'] as num?) ?? 0)),
+                        subtitle: Text(
+                          '${payment['tanggal_bayar'] ?? 'Tanggal tidak tersedia'} · ${payment['no_utang'] ?? 'Tagihan'}',
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 12),
+                  _primary(
+                    'Ubah data pelanggan',
+                    () => Navigator.pop(sheetContext, 'edit'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      if (action == 'edit' && mounted) {
+        await _editCustomer(customer);
+      }
+    } catch (error) {
+      if (mounted) _message('Gagal memuat detail pelanggan: $error');
+    }
+  }
+
+  Future<void> _editCustomer(Map<String, dynamic> customer) async {
+    final name = TextEditingController(text: customer['nama'] as String? ?? '');
+    final phone = TextEditingController(
+      text: customer['no_hp'] as String? ?? '',
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Ubah data pelanggan'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: name,
+              decoration: const InputDecoration(labelText: 'Nama'),
+            ),
+            TextField(
+              controller: phone,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(labelText: 'Nomor HP'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Batal'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Simpan'),
+          ),
+        ],
       ),
     );
-    if (action == 'installment' && mounted) {
-      await _addInstallment(d);
+    final customerId = customer['id'] as String?;
+    final version = customer['version'] as int?;
+    if (ok != true) {
+      name.dispose();
+      phone.dispose();
+      return;
+    }
+    if (name.text.trim().isEmpty || customerId == null || version == null) {
+      name.dispose();
+      phone.dispose();
+      _message('Data pelanggan tidak lengkap atau belum mendukung pembaruan.');
+      return;
+    }
+    try {
+      await widget.auth.api.updateCustomer(
+        id: customerId,
+        version: version,
+        name: name.text.trim(),
+        phone: phone.text.trim().isEmpty ? null : phone.text.trim(),
+      );
+      _operationalDataLoaded = false;
+      await _loadOperationalData();
+      _message('Data pelanggan berhasil diperbarui.');
+    } catch (error) {
+      _message('Gagal memperbarui data pelanggan: $error');
+    } finally {
+      name.dispose();
+      phone.dispose();
     }
   }
 
@@ -2464,17 +2690,15 @@ class _KulakanShellState extends State<KulakanShell> {
       _message('Tagihan ini belum tersinkron dengan server.');
       return;
     }
-    final nominal = await Navigator.of(context).push<int>(
-      MaterialPageRoute<int>(
-        builder: (_) => InstallmentPaymentPage(
-          customerName: target.name,
-          remaining: target.balance,
-        ),
+    final route = MaterialPageRoute<int>(
+      builder: (_) => InstallmentPaymentPage(
+        customerName: target.name,
+        remaining: target.balance,
       ),
     );
+    final nominal = await Navigator.of(context).push<int>(route);
+    await route.completed;
     if (nominal == null || !mounted) return;
-    // Finish the page transition before rebuilding the debt list.
-    await Future<void>.delayed(const Duration(milliseconds: 350));
     try {
       await widget.auth.api.recordDebtPayment(
         debtId: target.id!,
@@ -2488,94 +2712,96 @@ class _KulakanShellState extends State<KulakanShell> {
     }
   }
 
-  Future<void> _addInstallmentDialogOld([Debt? debt]) async {
-    if (debt == null && debts.isEmpty) {
-      _message('Belum ada utang pelanggan yang bisa dicatat cicilannya.');
-      return;
+  Future<void> _productDetails(Product p) async {
+    List<Map<String, dynamic>> movements = [];
+    String? movementError;
+    if (p.id != null) {
+      try {
+        movements = await widget.auth.api.getStockMovements(
+          productId: p.id,
+          limit: 10,
+        );
+      } catch (error) {
+        movementError = '$error';
+      }
     }
-    final target = debt ?? debts.first;
-    final amount = TextEditingController();
-    final ok = await showDialog<bool>(
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Cicilan · ${target.name}'),
-        content: TextField(
-          controller: amount,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(labelText: 'Jumlah diterima'),
+      isScrollControlled: true,
+      builder: (sheetContext) => Padding(
+        padding: const EdgeInsets.all(24),
+        child: SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  p.name,
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                Text(
+                  '${money(p.price)} per ${p.unit} · Stok ${p.stock} ${p.unit}',
+                ),
+                const SizedBox(height: 18),
+                const Text(
+                  'Riwayat pergerakan stok',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+                if (movementError != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Text(
+                      'Gagal memuat riwayat stok: $movementError',
+                      style: const TextStyle(color: Color(0xFFB3261E)),
+                    ),
+                  )
+                else if (movements.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 8),
+                    child: Text('Belum ada pergerakan stok tercatat.'),
+                  )
+                else
+                  ...movements.map(
+                    (movement) => ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        '${movement['tipe'] == 'masuk' ? 'Stok masuk' : 'Stok keluar'} · ${movement['jumlah'] ?? 0} ${p.unit}',
+                      ),
+                      subtitle: Text(
+                        '${movement['tanggal'] ?? 'Tanggal tidak tersedia'} · ${movement['alasan_sumber'] ?? movement['sumber'] ?? 'Perubahan stok'}',
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 12),
+                _primary('Ubah stok', () {
+                  Navigator.pop(sheetContext);
+                  _adjustStock();
+                }),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(sheetContext);
+                    _confirmRemoveProduct(p);
+                  },
+                  icon: const Icon(Icons.delete_outline),
+                  label: const Text('Hapus produk dari daftar'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 48),
+                    foregroundColor: const Color(0xFFB3261E),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Simpan'),
-          ),
-        ],
       ),
     );
-    final nominal = int.tryParse(amount.text.replaceAll(RegExp(r'\D'), ''));
-    amount.dispose();
-    if (ok != true) return;
-    // Let the dialog route finish its reverse transition before refreshing
-    // the page tree; otherwise Android can hit an inherited-element assertion.
-    await Future<void>.delayed(const Duration(milliseconds: 350));
-    if (target.id == null || nominal == null || nominal < 1) {
-      _message('Masukkan nominal cicilan yang valid.');
-      return;
-    }
-    try {
-      await widget.auth.api.recordDebtPayment(
-        debtId: target.id!,
-        amount: nominal,
-      );
-      _operationalDataLoaded = false;
-      await _loadOperationalData();
-      _message('Cicilan berhasil dicatat.');
-    } catch (error) {
-      _message('Gagal mencatat cicilan: $error');
-    }
   }
-
-  void _productDetails(Product p) => showModalBottomSheet<void>(
-    context: context,
-    builder: (context) => Padding(
-      padding: const EdgeInsets.all(24),
-      child: SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              p.name,
-              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-            ),
-            Text('${money(p.price)} per ${p.unit} · Stok ${p.stock} ${p.unit}'),
-            const SizedBox(height: 18),
-            _primary('Ubah stok', () {
-              Navigator.pop(context);
-              _adjustStock();
-            }),
-            const SizedBox(height: 8),
-            OutlinedButton.icon(
-              onPressed: () {
-                Navigator.pop(context);
-                _confirmRemoveProduct(p);
-              },
-              icon: const Icon(Icons.delete_outline),
-              label: const Text('Hapus produk dari daftar'),
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(double.infinity, 48),
-                foregroundColor: const Color(0xFFB3261E),
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
 
   Future<void> _confirmRemoveProduct(Product product) async {
     final confirmed = await showDialog<bool>(
@@ -2629,6 +2855,10 @@ class _KulakanShellState extends State<KulakanShell> {
     MaterialPageRoute(
       builder: (_) => SettingsPage(
         auth: widget.auth,
+        onRestore: () async {
+          _operationalDataLoaded = false;
+          await _loadOperationalData();
+        },
         onLogout: () {
           Navigator.pop(context);
           widget.auth.logout();
@@ -2636,8 +2866,1505 @@ class _KulakanShellState extends State<KulakanShell> {
       ),
     ),
   );
+
+  void _notifications() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => NotificationPage(
+          api: widget.auth.api,
+          onUnreadCountChanged: (count) {
+            if (mounted) setState(() => _unreadNotificationCount = count);
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _loadUnreadNotificationCount() async {
+    if (_notificationCountLoading ||
+        widget.auth.status != AuthStatus.signedIn) {
+      return;
+    }
+    _notificationCountLoading = true;
+    try {
+      final serverNotifications = await widget.auth.api.getNotifications();
+      final results = await Future.wait([
+        widget.auth.api.getUnreadNotificationCount(),
+        widget.auth.api.getProducts(),
+      ]);
+      final liveAlerts = buildLiveAlerts(
+        products: results[1] as List<Map<String, dynamic>>,
+        serverNotifications: serverNotifications,
+      );
+      if (mounted) {
+        setState(
+          () => _unreadNotificationCount =
+              (results[0] as int) + liveAlerts.length,
+        );
+      }
+    } catch (error) {
+      if (mounted) _message('Gagal memuat jumlah notifikasi: $error');
+    } finally {
+      _notificationCountLoading = false;
+    }
+  }
+
   void _message(String text) =>
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+}
+
+class NotificationPage extends StatefulWidget {
+  const NotificationPage({
+    super.key,
+    required this.api,
+    required this.onUnreadCountChanged,
+  });
+
+  final ApiClient api;
+  final ValueChanged<int> onUnreadCountChanged;
+
+  @override
+  State<NotificationPage> createState() => _NotificationPageState();
+}
+
+class _NotificationPageState extends State<NotificationPage> {
+  bool _loading = true;
+  bool _markingAll = false;
+  String? _error;
+  List<Map<String, dynamic>> _items = [];
+  int _unreadCount = 0;
+  int _liveAlertCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadNotifications();
+  }
+
+  Future<void> _loadNotifications() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final serverNotifications = await widget.api.getNotifications();
+      final results = await Future.wait([
+        widget.api.getUnreadNotificationCount(),
+        widget.api.getProducts(),
+      ]);
+      if (!mounted) return;
+      final liveAlerts = buildLiveAlerts(
+        products: results[1] as List<Map<String, dynamic>>,
+        serverNotifications: serverNotifications,
+      );
+      setState(() {
+        _items = [...liveAlerts, ...serverNotifications];
+        _unreadCount = results[0] as int;
+        _liveAlertCount = liveAlerts.length;
+        _loading = false;
+      });
+      widget.onUnreadCountChanged(_unreadCount + _liveAlertCount);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = 'Gagal memuat notifikasi: $error';
+      });
+    }
+  }
+
+  Future<void> _markAllRead() async {
+    setState(() => _markingAll = true);
+    try {
+      await widget.api.markAllNotificationsRead();
+      if (!mounted) return;
+      setState(() {
+        _items = _items
+            .map(
+              (item) => item['_live_alert'] == true
+                  ? item
+                  : {...item, 'is_read': true},
+            )
+            .toList();
+        _unreadCount = 0;
+        _markingAll = false;
+      });
+      widget.onUnreadCountChanged(_liveAlertCount);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _markingAll = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal menandai notifikasi: $error')),
+      );
+    }
+  }
+
+  Future<void> _openNotification(Map<String, dynamic> item) async {
+    if (item['_live_alert'] == true) {
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(item['judul'] as String? ?? 'Peringatan'),
+          content: Text(item['pesan'] as String? ?? ''),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Tutup'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    final id = item['id'] as String;
+    final isRead = item['is_read'] as bool? ?? false;
+    try {
+      final detail = await widget.api.getNotification(id);
+      if (!isRead) {
+        await widget.api.markNotificationRead(id);
+        if (!mounted) return;
+        setState(() {
+          final index = _items.indexWhere((row) => row['id'] == id);
+          if (index >= 0) _items[index] = {..._items[index], 'is_read': true};
+          _unreadCount = (_unreadCount - 1).clamp(0, _unreadCount);
+        });
+        widget.onUnreadCountChanged(_unreadCount + _liveAlertCount);
+      }
+      if (!mounted) return;
+      final product = detail['produk'] as Map<String, dynamic>?;
+      final isDebtNotification = item['tipe'] == 'hutang_jatuh_tempo';
+      final debt = detail['hutang'] as Map<String, dynamic>?;
+      final stockHistory = detail['riwayat_stok'] as List<dynamic>? ?? [];
+      final paymentHistory =
+          detail['riwayat_pembayaran'] as List<dynamic>? ?? [];
+      await showDialog<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text(
+            detail['judul'] as String? ??
+                (isDebtNotification ? 'Notifikasi utang' : 'Notifikasi stok'),
+          ),
+          content: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(detail['pesan'] as String? ?? ''),
+                if (isDebtNotification && debt != null) ...[
+                  const SizedBox(height: 12),
+                  if (debt['no_utang'] != null)
+                    Text('No. utang: ${debt['no_utang']}'),
+                  if (debt['customer'] is Map<String, dynamic>)
+                    Text(
+                      'Pelanggan: ${(debt['customer'] as Map<String, dynamic>)['nama'] ?? item['nama_pelanggan'] ?? 'Pelanggan'}',
+                    ),
+                  Text(
+                    'Sisa utang: Rp${_groupDigits(((debt['sisa'] as num?) ?? (item['sisa'] as num?) ?? 0).round().toString())}',
+                  ),
+                  if (debt['jatuh_tempo'] != null)
+                    Text('Jatuh tempo: ${debt['jatuh_tempo']}'),
+                  if (debt['status'] != null) Text('Status: ${debt['status']}'),
+                ] else if (product != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    '${product['nama_produk'] ?? item['nama_produk']} · ${product['stok'] ?? item['stok']} ${product['satuan'] ?? item['satuan']}',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ],
+                if (paymentHistory.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Riwayat pembayaran terakhir',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  for (final payment in paymentHistory.take(5))
+                    Text(
+                      '${payment['tanggal_bayar'] ?? '-'} · Rp${_groupDigits(((payment['nominal'] as num?) ?? 0).round().toString())}',
+                      style: const TextStyle(color: muted, fontSize: 13),
+                    ),
+                ],
+                if (stockHistory.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  const Text(
+                    'Riwayat stok terakhir',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  for (final row in stockHistory.take(5))
+                    Text(
+                      '${row['tanggal']} · ${row['tipe']} ${row['jumlah']} ${row['satuan'] ?? ''}',
+                      style: const TextStyle(color: muted, fontSize: 13),
+                    ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Tutup'),
+            ),
+          ],
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal membuka notifikasi: $error')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Text('Notifikasi'),
+      actions: [
+        if (_unreadCount > 0)
+          TextButton(
+            onPressed: _markingAll ? null : _markAllRead,
+            child: Text(_markingAll ? 'Menyimpan...' : 'Tandai dibaca'),
+          ),
+      ],
+    ),
+    body: _loading
+        ? const Center(child: CircularProgressIndicator())
+        : _error != null
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_error!, textAlign: TextAlign.center),
+                  const SizedBox(height: 12),
+                  OutlinedButton(
+                    onPressed: _loadNotifications,
+                    child: const Text('Coba lagi'),
+                  ),
+                ],
+              ),
+            ),
+          )
+        : RefreshIndicator(
+            onRefresh: _loadNotifications,
+            child: _items.isEmpty
+                ? ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.all(24),
+                    children: const [
+                      SizedBox(height: 100),
+                      Icon(Icons.notifications_none, color: muted, size: 42),
+                      SizedBox(height: 12),
+                      Center(child: Text('Belum ada notifikasi.')),
+                    ],
+                  )
+                : ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+                    children: [
+                      Text(
+                        [
+                          if (_liveAlertCount > 0)
+                            '$_liveAlertCount peringatan aktif',
+                          if (_unreadCount > 0) '$_unreadCount belum dibaca',
+                          if (_liveAlertCount == 0 && _unreadCount == 0)
+                            'Semua notifikasi sudah dibaca',
+                        ].join(' · '),
+                        style: const TextStyle(color: muted),
+                      ),
+                      const SizedBox(height: 12),
+                      ..._items.map((item) {
+                        final level = item['level'] as String? ?? 'menipis';
+                        final isRead = item['is_read'] as bool? ?? false;
+                        final isLive = item['_live_alert'] == true;
+                        final isDebt =
+                            item['tipe'] == 'hutang_jatuh_tempo' ||
+                            item['alert_type'] == 'debt_due';
+                        final isResolved =
+                            item['sudah_teratasi'] as bool? ?? false;
+                        final stock = item['stok'] as num?;
+                        final unit = item['satuan'] as String? ?? '';
+                        final remaining = item['sisa'] as num?;
+                        final daysUntilDue =
+                            item['hari_menuju_jatuh_tempo'] as num?;
+                        return _NotificationTile(
+                          icon: isDebt
+                              ? Icons.event_busy_outlined
+                              : level == 'habis'
+                              ? Icons.error_outline
+                              : Icons.inventory_2_outlined,
+                          iconColor: isDebt || level == 'habis'
+                              ? const Color(0xFFB34335)
+                              : const Color(0xFFC96A36),
+                          title:
+                              item['judul'] as String? ??
+                              (isDebt ? 'Tagihan jatuh tempo' : 'Stok menipis'),
+                          subtitle: item['pesan'] as String? ?? '',
+                          detail: [
+                            if (stock != null) 'Stok $stock $unit',
+                            if (isDebt && remaining != null)
+                              'Sisa Rp${_groupDigits(remaining.round().toString())}',
+                            if (isDebt && item['jatuh_tempo'] != null)
+                              'Jatuh tempo ${item['jatuh_tempo']}',
+                            if (isDebt && daysUntilDue != null)
+                              daysUntilDue == 0
+                                  ? 'Hari ini'
+                                  : daysUntilDue < 0
+                                  ? 'Terlambat ${-daysUntilDue.toInt()} hari'
+                                  : 'Dalam ${daysUntilDue.toInt()} hari',
+                            if (isResolved)
+                              isDebt ? 'Utang lunas' : 'Stok sudah aman',
+                            if (isLive) 'Perlu perhatian',
+                            if (!isLive && !isRead) 'Belum dibaca',
+                          ].join(' · '),
+                          onTap: () => _openNotification(item),
+                        );
+                      }),
+                    ],
+                  ),
+          ),
+  );
+}
+
+class _TransactionReceiptDialog extends StatelessWidget {
+  const _TransactionReceiptDialog({
+    required this.receipt,
+    required this.formatMoney,
+  });
+
+  final Map<String, dynamic> receipt;
+  final String Function(num) formatMoney;
+
+  @override
+  Widget build(BuildContext context) {
+    final items = receipt['items'] as List<dynamic>? ?? [];
+    final customer = receipt['pelanggan'] as Map<String, dynamic>?;
+    final store = receipt['toko'] as Map<String, dynamic>?;
+
+    return AlertDialog(
+      title: Text(receipt['no_transaksi'] as String? ?? 'Struk transaksi'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(store?['nama_toko'] as String? ?? ''),
+              Text(store?['alamat'] as String? ?? ''),
+              Text(
+                '${customer?['nama'] ?? 'Pelanggan umum'} · ${receipt['metode_bayar'] == 'utang' ? 'Utang' : 'Tunai'}',
+                style: const TextStyle(color: muted),
+              ),
+              const Divider(height: 24),
+              for (final item in items)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${item['nama_produk']}\n${item['jumlah']} ${item['satuan']} × ${formatMoney((item['harga_satuan'] as num?) ?? 0)}',
+                        ),
+                      ),
+                      Text(formatMoney((item['subtotal'] as num?) ?? 0)),
+                    ],
+                  ),
+                ),
+              const Divider(height: 24),
+              _row(
+                'Total',
+                formatMoney((receipt['total'] as num?) ?? 0),
+                bold: true,
+              ),
+              _row(
+                'Diterima',
+                formatMoney((receipt['uang_diterima'] as num?) ?? 0),
+              ),
+              _row(
+                'Kembalian',
+                formatMoney((receipt['kembalian'] as num?) ?? 0),
+              ),
+              if (receipt['utang_awal'] is num &&
+                  (receipt['utang_awal'] as num) > 0)
+                _row('Utang', formatMoney(receipt['utang_awal'] as num)),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Tutup'),
+        ),
+      ],
+    );
+  }
+
+  Widget _row(String title, String value, {bool bold = false}) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 3),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: [
+        Text(
+          title,
+          style: TextStyle(fontWeight: bold ? FontWeight.bold : null),
+        ),
+        Text(
+          value,
+          style: TextStyle(fontWeight: bold ? FontWeight.bold : null),
+        ),
+      ],
+    ),
+  );
+}
+
+class TransactionHistoryPage extends StatefulWidget {
+  const TransactionHistoryPage({
+    super.key,
+    required this.api,
+    required this.formatMoney,
+    this.initialTransactionId,
+  });
+
+  final ApiClient api;
+  final String Function(num) formatMoney;
+  final String? initialTransactionId;
+
+  @override
+  State<TransactionHistoryPage> createState() => _TransactionHistoryPageState();
+}
+
+class _TransactionHistoryPageState extends State<TransactionHistoryPage> {
+  static const _pageSize = 100;
+  final _query = TextEditingController();
+  List<Map<String, dynamic>> _items = [];
+  String _method = 'semua';
+  int _page = 1;
+  bool _loading = true;
+  bool _loadingMore = false;
+  bool _hasMore = false;
+  bool _initialDetailOpened = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load({bool append = false}) async {
+    if (append) {
+      setState(() => _loadingMore = true);
+    } else {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _page = 1;
+      });
+    }
+    try {
+      final page = append ? _page + 1 : 1;
+      final rows = await widget.api.getTransactions(
+        query: _query.text,
+        method: _method,
+        page: page,
+        limit: _pageSize,
+      );
+      if (!mounted) return;
+      setState(() {
+        _items = append ? [..._items, ...rows] : rows;
+        _page = page;
+        _hasMore = rows.length == _pageSize;
+        _loading = false;
+        _loadingMore = false;
+      });
+      final initialId = widget.initialTransactionId;
+      if (!append && initialId != null && !_initialDetailOpened) {
+        _initialDetailOpened = true;
+        await _showTransaction(initialId);
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadingMore = false;
+        _error = 'Gagal memuat riwayat transaksi: $error';
+      });
+    }
+  }
+
+  Future<void> _showTransaction(String id) async {
+    try {
+      final receipt = await widget.api.getTransaction(id);
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (_) => _TransactionReceiptDialog(
+          receipt: receipt,
+          formatMoney: widget.formatMoney,
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal memuat detail transaksi: $error')),
+      );
+    }
+  }
+
+  String _dateTime(String? value) {
+    final date = DateTime.tryParse(value ?? '');
+    if (date == null) return '-';
+    final local = date.toLocal();
+    return '${local.day.toString().padLeft(2, '0')}/${local.month.toString().padLeft(2, '0')} ${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Riwayat transaksi')),
+    body: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+          child: TextField(
+            controller: _query,
+            textInputAction: TextInputAction.search,
+            onSubmitted: (_) => _load(),
+            decoration: InputDecoration(
+              labelText: 'Cari transaksi',
+              hintText: 'Nomor transaksi / pelanggan',
+              prefixIcon: const Icon(Icons.search),
+              suffixIcon: IconButton(
+                tooltip: 'Cari',
+                onPressed: () => _load(),
+                icon: const Icon(Icons.arrow_forward),
+              ),
+              border: const OutlineInputBorder(),
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          child: SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(value: 'semua', label: Text('Semua')),
+              ButtonSegment(value: 'tunai', label: Text('Tunai')),
+              ButtonSegment(value: 'utang', label: Text('Utang')),
+            ],
+            selected: {_method},
+            onSelectionChanged: (selection) {
+              if (selection.isEmpty) return;
+              setState(() => _method = selection.first);
+              _load();
+            },
+          ),
+        ),
+        const SizedBox(height: 8),
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(_error!, textAlign: TextAlign.center),
+                        const SizedBox(height: 12),
+                        OutlinedButton(
+                          onPressed: _load,
+                          child: const Text('Coba lagi'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : RefreshIndicator(
+                  onRefresh: _load,
+                  child: ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    children: [
+                      if (_items.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.only(top: 42),
+                          child: Center(
+                            child: Text('Tidak ada transaksi yang cocok.'),
+                          ),
+                        ),
+                      ..._items.map((item) {
+                        final customer =
+                            item['pelanggan'] as Map<String, dynamic>?;
+                        return ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          onTap: () => _showTransaction(item['id'] as String),
+                          title: Text(
+                            '#${item['no_transaksi']}',
+                            style: const TextStyle(fontWeight: FontWeight.w600),
+                          ),
+                          subtitle: Text(
+                            '${customer?['nama'] ?? 'Pelanggan umum'} · ${_dateTime(item['created_at'] as String?)} · ${item['jumlah_jenis_produk'] ?? 0} jenis produk',
+                          ),
+                          trailing: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Text(
+                                widget.formatMoney(
+                                  (item['total'] as num?) ?? 0,
+                                ),
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              Text(
+                                item['metode_bayar'] == 'utang'
+                                    ? 'Utang'
+                                    : 'Tunai',
+                                style: const TextStyle(
+                                  color: muted,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                      if (_hasMore)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          child: OutlinedButton(
+                            onPressed: _loadingMore
+                                ? null
+                                : () => _load(append: true),
+                            child: Text(
+                              _loadingMore ? 'Memuat...' : 'Muat lebih banyak',
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+        ),
+      ],
+    ),
+  );
+}
+
+class NotificationSettingsPage extends StatefulWidget {
+  const NotificationSettingsPage({super.key, required this.api});
+
+  final ApiClient api;
+
+  @override
+  State<NotificationSettingsPage> createState() =>
+      _NotificationSettingsPageState();
+}
+
+class _NotificationSettingsPageState extends State<NotificationSettingsPage> {
+  static const _storageKey = 'kulakan_notification_settings_v1';
+  static const _storage = FlutterSecureStorage();
+
+  bool _deviceNotifications = true;
+  bool _debtRemindersEnabled = true;
+  int _daysBeforeDue = 3;
+  bool _lowStock = true;
+  bool _dailySales = false;
+  bool _loading = true;
+  bool _saving = false;
+  String? _loadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSettings();
+  }
+
+  Future<void> _loadSettings() async {
+    try {
+      final results = await Future.wait([
+        _storage.read(key: _storageKey),
+        widget.api.getNotificationSettings(),
+      ]);
+      final saved = results[0] as String?;
+      final serverSettings = results[1] as Map<String, dynamic>;
+      final debtRemindersEnabled = serverSettings['hutang_aktif'];
+      final daysBeforeDue = serverSettings['hutang_hari_sebelum'];
+      if (debtRemindersEnabled is! bool ||
+          daysBeforeDue is! num ||
+          daysBeforeDue < 0 ||
+          daysBeforeDue > 30 ||
+          daysBeforeDue % 1 != 0) {
+        throw const FormatException(
+          'Respons pengaturan pengingat utang dari API tidak valid.',
+        );
+      }
+      var deviceNotifications = _deviceNotifications;
+      var lowStock = _lowStock;
+      var dailySales = _dailySales;
+      if (saved != null) {
+        final values = jsonDecode(saved) as Map<String, dynamic>;
+        deviceNotifications = values['device'] as bool? ?? true;
+        lowStock = values['lowStock'] as bool? ?? true;
+        dailySales = values['dailySales'] as bool? ?? false;
+      }
+      if (!mounted) return;
+      setState(() {
+        _deviceNotifications = deviceNotifications;
+        _debtRemindersEnabled = debtRemindersEnabled;
+        _daysBeforeDue = daysBeforeDue.toInt();
+        _lowStock = lowStock;
+        _dailySales = dailySales;
+        _loading = false;
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadError = 'Gagal memuat pengaturan notifikasi: $error';
+        });
+      }
+    }
+  }
+
+  Future<void> _saveSettings() async {
+    setState(() => _saving = true);
+    var serverSettingsSaved = false;
+    try {
+      await widget.api.updateNotificationSettings(
+        debtRemindersEnabled: _debtRemindersEnabled,
+        daysBeforeDue: _daysBeforeDue,
+      );
+      serverSettingsSaved = true;
+      await _storage.write(
+        key: _storageKey,
+        value: jsonEncode({
+          'device': _deviceNotifications,
+          'lowStock': _lowStock,
+          'dailySales': _dailySales,
+        }),
+      );
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Pengaturan notifikasi berhasil disimpan.'),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            serverSettingsSaved
+                ? 'Pengaturan API tersimpan, tetapi pengaturan perangkat gagal disimpan: $error'
+                : 'Gagal menyimpan pengaturan notifikasi ke API: $error',
+          ),
+        ),
+      );
+    }
+  }
+
+  Widget _settingRow({
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) => Padding(
+    padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
+    child: Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
+              const SizedBox(height: 3),
+              Text(
+                subtitle,
+                style: const TextStyle(color: muted, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+        Switch(value: value, activeTrackColor: ink, onChanged: onChanged),
+      ],
+    ),
+  );
+
+  Widget _settingsGroup(List<Widget> children) => Container(
+    decoration: BoxDecoration(
+      color: Colors.white,
+      border: Border.all(color: line),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    child: Column(
+      children: [
+        for (var index = 0; index < children.length; index++) ...[
+          if (index > 0) const Divider(height: 1, indent: 14, endIndent: 14),
+          children[index],
+        ],
+      ],
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Pengaturan notifikasi'),
+          Text(
+            'Atur pengingat dan aktivitas toko',
+            style: TextStyle(fontSize: 12, color: muted),
+          ),
+        ],
+      ),
+    ),
+    body: _loading
+        ? const Center(child: CircularProgressIndicator())
+        : _loadError != null
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_loadError!, textAlign: TextAlign.center),
+                  const SizedBox(height: 12),
+                  OutlinedButton(
+                    onPressed: () {
+                      setState(() {
+                        _loading = true;
+                        _loadError = null;
+                      });
+                      _loadSettings();
+                    },
+                    child: const Text('Coba lagi'),
+                  ),
+                ],
+              ),
+            ),
+          )
+        : ListView(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(bottom: 10),
+                child: Text(
+                  'PENGATURAN / 16 · NOTIFIKASI',
+                  style: TextStyle(
+                    color: muted,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+                decoration: BoxDecoration(
+                  color: soft,
+                  border: Border.all(color: line),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: _settingRow(
+                  title: 'Notifikasi perangkat',
+                  subtitle:
+                      'Tampilkan pemberitahuan dari Kulakan di perangkat ini.',
+                  value: _deviceNotifications,
+                  onChanged: (value) =>
+                      setState(() => _deviceNotifications = value),
+                ),
+              ),
+              const SizedBox(height: 16),
+              const Text('Pengingat utang', style: TextStyle(fontSize: 18)),
+              const SizedBox(height: 8),
+              _settingsGroup([
+                _settingRow(
+                  title: 'Pengingat utang jatuh tempo',
+                  subtitle: 'Termasuk sebelum jatuh tempo, hari H, dan setelah terlambat.',
+                  value: _debtRemindersEnabled,
+                  onChanged: (value) =>
+                      setState(() => _debtRemindersEnabled = value),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 14, 14, 14),
+                  child: DropdownButtonFormField<int>(
+                    initialValue: _daysBeforeDue,
+                    decoration: const InputDecoration(
+                      labelText: 'Ingatkan sebelum jatuh tempo',
+                      helperText: '0 = hanya hari jatuh tempo.',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: List.generate(
+                      31,
+                      (days) => DropdownMenuItem(
+                        value: days,
+                        child: Text(
+                          days == 0 ? 'Hari jatuh tempo saja' : '$days hari',
+                        ),
+                      ),
+                    ),
+                    onChanged: (value) {
+                      if (value != null) {
+                        setState(() => _daysBeforeDue = value);
+                      }
+                    },
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 16),
+              const Text('Aktivitas toko', style: TextStyle(fontSize: 18)),
+              const SizedBox(height: 8),
+              _settingsGroup([
+                _settingRow(
+                  title: 'Stok menipis',
+                  subtitle: 'Beri tahu saat stok mencapai batas minimum.',
+                  value: _lowStock,
+                  onChanged: (value) => setState(() => _lowStock = value),
+                ),
+                _settingRow(
+                  title: 'Ringkasan penjualan',
+                  subtitle: 'Terima ringkasan penjualan setiap hari.',
+                  value: _dailySales,
+                  onChanged: (value) => setState(() => _dailySales = value),
+                ),
+              ]),
+              const SizedBox(height: 14),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: soft,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.notifications_none, size: 18, color: muted),
+                    SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        'Pengingat ini hanya untuk kamu. Pesan WhatsApp ke pelanggan tetap perlu dikonfirmasi sebelum dikirim.',
+                        style: TextStyle(color: muted, fontSize: 12),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                height: 48,
+                child: FilledButton(
+                  onPressed: _saving ? null : _saveSettings,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: ink,
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(7),
+                    ),
+                  ),
+                  child: Text(
+                    _saving ? 'Menyimpan...' : 'Simpan perubahan',
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ),
+              ),
+            ],
+          ),
+  );
+}
+
+class ProductCreatePage extends StatefulWidget {
+  const ProductCreatePage({
+    super.key,
+    required this.api,
+    required this.formatMoney,
+    required this.scanBarcode,
+    this.initialBarcode,
+  });
+
+  final ApiClient api;
+  final String Function(num) formatMoney;
+  final Future<String?> Function() scanBarcode;
+  final String? initialBarcode;
+
+  @override
+  State<ProductCreatePage> createState() => _ProductCreatePageState();
+}
+
+class _ProductCreatePageState extends State<ProductCreatePage> {
+  final _formKey = GlobalKey<FormState>();
+  final _name = TextEditingController();
+  final _salePrice = TextEditingController();
+  final _costPrice = TextEditingController();
+  final _initialStock = TextEditingController(text: '0');
+  final _lowStockLimit = TextEditingController(
+    text: defaultLowStockThreshold.toStringAsFixed(0),
+  );
+  late final TextEditingController _barcode;
+  String _kind = 'kemasan';
+  String _unit = 'pcs';
+  bool _favorite = false;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _barcode = TextEditingController(text: widget.initialBarcode ?? '');
+    _salePrice.addListener(_priceChanged);
+    _costPrice.addListener(_priceChanged);
+  }
+
+  void _priceChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _salePrice.removeListener(_priceChanged);
+    _costPrice.removeListener(_priceChanged);
+    _name.dispose();
+    _salePrice.dispose();
+    _costPrice.dispose();
+    _initialStock.dispose();
+    _lowStockLimit.dispose();
+    _barcode.dispose();
+    super.dispose();
+  }
+
+  int? _parseMoney(String value) =>
+      int.tryParse(value.replaceAll(RegExp(r'\D'), ''));
+
+  double? _parseQuantity(String value) =>
+      double.tryParse(value.trim().replaceAll(',', '.'));
+
+  String? _validateMoney(String? value) {
+    final amount = _parseMoney(value ?? '');
+    if (amount == null) return 'Masukkan harga.';
+    if (amount > 1000000000) return 'Harga maksimal Rp1.000.000.000.';
+    return null;
+  }
+
+  String? _validateQuantity(String? value, {required bool allowDecimal}) {
+    final amount = _parseQuantity(value ?? '');
+    if (amount == null || amount < 0 || amount > 1000000) {
+      return 'Masukkan jumlah antara 0 dan 1.000.000.';
+    }
+    if (!allowDecimal && amount % 1 != 0) {
+      return 'Stok kemasan harus berupa bilangan bulat.';
+    }
+    return null;
+  }
+
+  Future<void> _scan() async {
+    final scanned = await widget.scanBarcode();
+    if (!mounted || scanned == null) return;
+    setState(() => _barcode.text = scanned);
+  }
+
+  Future<void> _save() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    setState(() => _saving = true);
+    try {
+      final product = await widget.api.createProduct(
+        name: _name.text.trim(),
+        salePrice: _parseMoney(_salePrice.text)!,
+        costPrice: _parseMoney(_costPrice.text)!,
+        unit: _unit,
+        kind: _kind,
+        initialStock: _parseQuantity(_initialStock.text)!,
+        barcode: _barcode.text.trim().isEmpty ? null : _barcode.text.trim(),
+        lowStockLimit: _parseQuantity(_lowStockLimit.text)!,
+        favorite: _favorite,
+      );
+      if (mounted) Navigator.of(context).pop(product);
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal menyimpan produk: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Widget _priceField({
+    required TextEditingController controller,
+    required String label,
+  }) => Expanded(
+    child: TextFormField(
+      controller: controller,
+      keyboardType: TextInputType.number,
+      inputFormatters: [_RupiahInputFormatter()],
+      validator: _validateMoney,
+      decoration: InputDecoration(
+        labelText: label,
+        prefixText: 'Rp',
+        border: const OutlineInputBorder(),
+      ),
+    ),
+  );
+
+  Widget _numberField({
+    required TextEditingController controller,
+    required String label,
+    required String helper,
+    required String? Function(String?) validator,
+    bool decimal = false,
+  }) => TextFormField(
+    controller: controller,
+    keyboardType: TextInputType.numberWithOptions(decimal: decimal),
+    validator: validator,
+    decoration: InputDecoration(
+      labelText: label,
+      helperText: helper,
+      border: const OutlineInputBorder(),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      leading: IconButton(
+        tooltip: 'Kembali',
+        onPressed: () => Navigator.pop(context),
+        icon: const Icon(Icons.arrow_back),
+      ),
+      title: const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text('Tambah produk'),
+          Text(
+            'Detail produk baru',
+            style: TextStyle(fontSize: 12, color: muted),
+          ),
+        ],
+      ),
+    ),
+    body: SafeArea(
+      top: false,
+      child: Column(
+        children: [
+          Expanded(
+            child: Form(
+              key: _formKey,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      border: Border.all(color: line),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextFormField(
+                          controller: _name,
+                          textCapitalization: TextCapitalization.sentences,
+                          maxLength: 150,
+                          validator: (value) => value?.trim().isNotEmpty == true
+                              ? null
+                              : 'Nama produk wajib diisi.',
+                          decoration: const InputDecoration(
+                            labelText: 'Nama produk',
+                            border: OutlineInputBorder(),
+                            counterText: '',
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Row(
+                          children: [
+                            _priceField(
+                              controller: _salePrice,
+                              label: 'Harga jual / $_unit',
+                            ),
+                            const SizedBox(width: 10),
+                            _priceField(
+                              controller: _costPrice,
+                              label: 'Harga modal / $_unit',
+                            ),
+                          ],
+                        ),
+                        if (_parseMoney(_salePrice.text) != null &&
+                            _parseMoney(_costPrice.text) != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            'Selisih ${widget.formatMoney(_parseMoney(_salePrice.text)! - _parseMoney(_costPrice.text)!)} per $_unit untuk perhitungan laba sederhana.',
+                            style: const TextStyle(color: muted, fontSize: 11),
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+                        DropdownButtonFormField<String>(
+                          initialValue: _kind,
+                          decoration: const InputDecoration(
+                            labelText: 'Jenis barang',
+                            border: OutlineInputBorder(),
+                          ),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'kemasan',
+                              child: Text('Kemasan'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'curah',
+                              child: Text('Curah'),
+                            ),
+                          ],
+                          onChanged: (value) {
+                            if (value == null) return;
+                            setState(() {
+                              _kind = value;
+                              _unit = value == 'curah' ? 'kg' : 'pcs';
+                            });
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        DropdownButtonFormField<String>(
+                          key: ValueKey(_kind),
+                          initialValue: _unit,
+                          decoration: const InputDecoration(
+                            labelText: 'Satuan',
+                            border: OutlineInputBorder(),
+                          ),
+                          items:
+                              (_kind == 'curah'
+                                      ? const ['kg', 'liter']
+                                      : const [
+                                          'pcs',
+                                          'botol',
+                                          'bungkus',
+                                          'kotak',
+                                        ])
+                                  .map(
+                                    (unit) => DropdownMenuItem(
+                                      value: unit,
+                                      child: Text(unit),
+                                    ),
+                                  )
+                                  .toList(),
+                          onChanged: (value) {
+                            if (value != null) setState(() => _unit = value);
+                          },
+                        ),
+                        const SizedBox(height: 12),
+                        _numberField(
+                          controller: _lowStockLimit,
+                          label: 'Batas stok menipis',
+                          helper: 'Stok akan ditandai menipis saat mencapai batas ini.',
+                          validator: (value) {
+                            final amount = _parseQuantity(value ?? '');
+                            if (amount == null ||
+                                amount < 0 ||
+                                amount > 1000000) {
+                              return 'Masukkan batas stok yang valid.';
+                            }
+                            if (_kind == 'kemasan' && amount % 1 != 0) {
+                              return 'Batas stok kemasan harus bilangan bulat.';
+                            }
+                            return null;
+                          },
+                          decimal: _kind == 'curah',
+                        ),
+                        const SizedBox(height: 12),
+                        TextFormField(
+                          controller: _barcode,
+                          maxLength: 64,
+                          validator: (value) {
+                            final code = value?.trim() ?? '';
+                            if (code.isEmpty) return null;
+                            if (!RegExp(r'^[A-Za-z0-9._-]+$').hasMatch(code)) {
+                              return 'Gunakan huruf, angka, titik, tanda hubung, atau garis bawah.';
+                            }
+                            return null;
+                          },
+                          decoration: InputDecoration(
+                            labelText: 'Barcode (opsional)',
+                            counterText: '',
+                            border: const OutlineInputBorder(),
+                            suffixIcon: IconButton(
+                              tooltip: 'Pindai barcode',
+                              onPressed: _scan,
+                              icon: const Icon(Icons.qr_code_scanner),
+                            ),
+                          ),
+                        ),
+                        Row(
+                          children: [
+                            Checkbox(
+                              value: _favorite,
+                              onChanged: (value) =>
+                                  setState(() => _favorite = value ?? false),
+                            ),
+                            const Expanded(
+                              child: Text(
+                                'Jadikan favorit kasir',
+                                style: TextStyle(fontSize: 13),
+                              ),
+                            ),
+                          ],
+                        ),
+                        _numberField(
+                          controller: _initialStock,
+                          label: 'Stok awal ($_unit)',
+                          helper:
+                              'Jumlah stok saat produk pertama kali dibuat.',
+                          validator: (value) => _validateQuantity(
+                            value,
+                            allowDecimal: _kind == 'curah',
+                          ),
+                          decimal: _kind == 'curah',
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: soft,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(Icons.info_outline, size: 18, color: muted),
+                        SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            'Stok awal dicatat saat produk dibuat. Perubahan berikutnya sebaiknya melalui catatan stok masuk / keluar agar riwayat tetap akurat.',
+                            style: TextStyle(color: muted, fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+            child: SizedBox(
+              width: double.infinity,
+              height: 50,
+              child: FilledButton(
+                onPressed: _saving ? null : _save,
+                style: FilledButton.styleFrom(
+                  backgroundColor: ink,
+                  foregroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                ),
+                child: Text(_saving ? 'Menyimpan...' : 'Simpan produk'),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _NotificationTile extends StatelessWidget {
+  const _NotificationTile({
+    required this.icon,
+    required this.iconColor,
+    required this.title,
+    required this.subtitle,
+    this.detail,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final Color iconColor;
+  final String title;
+  final String subtitle;
+  final String? detail;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      elevation: 0,
+      color: soft,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: const BorderSide(color: line),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: iconColor.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(22),
+                ),
+                child: Icon(icon, color: iconColor),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w700,
+                        fontSize: 16,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(subtitle, style: const TextStyle(color: muted)),
+                    if (detail != null && detail!.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        detail!,
+                        style: const TextStyle(
+                          color: ink,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              if (onTap != null)
+                const Padding(
+                  padding: EdgeInsets.only(left: 8, top: 10),
+                  child: Icon(Icons.chevron_right, color: muted),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class BarcodeScannerPage extends StatefulWidget {
@@ -2971,9 +4698,15 @@ class _InstallmentPaymentPageState extends State<InstallmentPaymentPage> {
 }
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key, required this.auth, required this.onLogout});
+  const SettingsPage({
+    super.key,
+    required this.auth,
+    required this.onLogout,
+    required this.onRestore,
+  });
   final AuthController auth;
   final VoidCallback onLogout;
+  final Future<void> Function() onRestore;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -2987,11 +4720,19 @@ class _SettingsPageState extends State<SettingsPage> {
   StoreProfile? profile;
   bool loading = true;
   bool saving = false;
+  bool loadingBackups = true;
+  bool creatingBackup = false;
+  bool restoringBackup = false;
+  String? downloadingBackupId;
+  Map<String, dynamic>? latestBackup;
+  List<Map<String, dynamic>> backups = [];
+  String? backupError;
 
   @override
   void initState() {
     super.initState();
     _loadProfile();
+    _loadBackups();
   }
 
   Future<void> _loadProfile() async {
@@ -3043,6 +4784,189 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _loadBackups() async {
+    try {
+      final result = await widget.auth.api.getBackups();
+      if (!mounted) return;
+      setState(() {
+        latestBackup = result['latest'] as Map<String, dynamic>?;
+        backups = (result['backups'] as List<dynamic>? ?? [])
+            .cast<Map<String, dynamic>>();
+        loadingBackups = false;
+        backupError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        loadingBackups = false;
+        backupError = 'Gagal memuat cadangan dari API: $error';
+      });
+    }
+  }
+
+  Future<void> _createBackup() async {
+    setState(() => creatingBackup = true);
+    try {
+      await widget.auth.api.createBackup();
+      if (!mounted) return;
+      setState(() => creatingBackup = false);
+      await _loadBackups();
+      _showMessage('Cadangan berhasil dibuat di server.');
+    } catch (error) {
+      if (mounted) setState(() => creatingBackup = false);
+      _showMessage('Gagal membuat cadangan: $error');
+    }
+  }
+
+  Future<void> _downloadBackup(Map<String, dynamic> backup) async {
+    final backupId = backup['id'] as String?;
+    if (backupId == null || backupId.isEmpty) {
+      _showMessage('ID cadangan tidak tersedia.');
+      return;
+    }
+    setState(() => downloadingBackupId = backupId);
+    try {
+      final bytes = await widget.auth.api.downloadBackup(backupId);
+      if (!mounted) return;
+      final savedPath = await FileSaver.instance.saveAs(
+        name: 'kulakan-backup-$backupId',
+        bytes: bytes,
+        fileExtension: 'json',
+        mimeType: MimeType.custom,
+        customMimeType: 'application/json',
+        dialogTitle: 'Simpan cadangan Kulakan',
+      );
+      if (!mounted) return;
+      if (savedPath != null) _showMessage('Cadangan berhasil diunduh.');
+    } catch (error) {
+      if (mounted) _showMessage('Gagal mengunduh cadangan: $error');
+    } finally {
+      if (mounted) setState(() => downloadingBackupId = null);
+    }
+  }
+
+  Future<void> _restoreFromBackup() async {
+    if (backups.isEmpty) {
+      _showMessage('Belum ada cadangan yang bisa dipulihkan.');
+      return;
+    }
+    final selected = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(8),
+              child: Text(
+                'Pilih cadangan',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+              ),
+            ),
+            ...backups.map(
+              (backup) => ListTile(
+                leading: const Icon(Icons.cloud_outlined),
+                title: Text(_backupDate(backup['created_at'] as String?)),
+                subtitle: Text(
+                  'Revisi data ${backup['data_revision'] ?? '-'} · ${backup['status'] ?? ''}',
+                ),
+                trailing: downloadingBackupId == backup['id']
+                    ? const SizedBox(
+                        width: 24,
+                        height: 24,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : IconButton(
+                        tooltip: 'Unduh cadangan',
+                        onPressed: downloadingBackupId != null
+                            ? null
+                            : () => _downloadBackup(backup),
+                        icon: const Icon(Icons.download_outlined),
+                      ),
+                onTap: () => Navigator.pop(context, backup),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (selected == null || !mounted) return;
+
+    setState(() => restoringBackup = true);
+    try {
+      final preview = await widget.auth.api.previewRestore(
+        selected['id'] as String,
+      );
+      if (!mounted) return;
+      setState(() => restoringBackup = false);
+      final summary = preview['summary'];
+      final warnings = preview['warnings'] as List<dynamic>? ?? [];
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Pulihkan cadangan?'),
+          content: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'Data toko di server akan diganti dengan isi cadangan ini. Tindakan ini berlaku untuk semua perangkat.',
+                ),
+                const SizedBox(height: 12),
+                if (summary != null) Text(jsonEncode(summary)),
+                for (final warning in warnings)
+                  Text(
+                    warning.toString(),
+                    style: const TextStyle(color: Colors.deepOrange),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Batal'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFFB3261E),
+              ),
+              child: const Text('Pulihkan data'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+
+      setState(() => restoringBackup = true);
+      await widget.auth.api.commitRestore(
+        backupId: selected['id'] as String,
+        restoreRequestId: preview['restore_request_id'] as String,
+        confirmationToken: preview['confirmation_token'] as String,
+        expectedRevision: (preview['expected_revision'] as num).toInt(),
+      );
+      if (!mounted) return;
+      setState(() => restoringBackup = false);
+      await widget.onRestore();
+      _showMessage('Data toko berhasil dipulihkan dari server.');
+    } catch (error) {
+      if (mounted) {
+        setState(() => restoringBackup = false);
+        _showMessage('Gagal memulihkan data: $error');
+      }
+    }
+  }
+
+  String _backupDate(String? value) {
+    final date = DateTime.tryParse(value ?? '');
+    if (date == null) return 'Tanggal tidak tersedia';
+    final local = date.toLocal();
+    return '${local.day.toString().padLeft(2, '0')}/${local.month.toString().padLeft(2, '0')}/${local.year} · ${local.hour.toString().padLeft(2, '0')}.${local.minute.toString().padLeft(2, '0')}';
+  }
+
   void _showMessage(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -3069,6 +4993,28 @@ class _SettingsPageState extends State<SettingsPage> {
               const Text(
                 'Kelola identitas, akun, dan cadangan',
                 style: TextStyle(color: muted),
+              ),
+              const SizedBox(height: 20),
+              Card(
+                margin: EdgeInsets.zero,
+                elevation: 0,
+                color: soft,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                  side: const BorderSide(color: line),
+                ),
+                child: ListTile(
+                  leading: const Icon(Icons.notifications_none, color: ink),
+                  title: const Text('Pengaturan notifikasi'),
+                  subtitle: const Text('Atur pengingat dan aktivitas toko'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          NotificationSettingsPage(api: widget.auth.api),
+                    ),
+                  ),
+                ),
               ),
               const SizedBox(height: 20),
               const Text('Identitas toko', style: TextStyle(fontSize: 20)),
@@ -3129,7 +5075,7 @@ class _SettingsPageState extends State<SettingsPage> {
               const SizedBox(height: 18),
               const Text('Cadangan data', style: TextStyle(fontSize: 20)),
               const SizedBox(height: 10),
-              const Card(
+              Card(
                 color: soft,
                 child: Padding(
                   padding: EdgeInsets.all(16),
@@ -3137,9 +5083,64 @@ class _SettingsPageState extends State<SettingsPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Fitur cadangan per toko belum tersedia pada API yang terpasang.',
+                        backupError ??
+                            (loadingBackups
+                                ? 'Memuat cadangan dari server...'
+                                : latestBackup == null
+                                ? 'Belum ada cadangan data.'
+                                : 'Cadangan terakhir · ${_backupDate(latestBackup!['created_at'] as String?)}'),
                       ),
+                      if (latestBackup != null)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            '${backups.length} cadangan tersedia · revisi data ${latestBackup!['data_revision'] ?? '-'}',
+                            style: const TextStyle(color: muted),
+                          ),
+                        ),
+                      if (backupError != null)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton(
+                            onPressed: () {
+                              setState(() {
+                                loadingBackups = true;
+                                backupError = null;
+                              });
+                              _loadBackups();
+                            },
+                            child: const Text('Coba muat ulang'),
+                          ),
+                        ),
                     ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: creatingBackup || loadingBackups
+                      ? null
+                      : _createBackup,
+                  child: Text(
+                    creatingBackup
+                        ? 'Membuat cadangan...'
+                        : 'Cadangkan data sekarang',
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  onPressed: backups.isEmpty || restoringBackup
+                      ? null
+                      : _restoreFromBackup,
+                  child: Text(
+                    restoringBackup
+                        ? 'Memulihkan data...'
+                        : 'Pulihkan dari cadangan',
                   ),
                 ),
               ),
