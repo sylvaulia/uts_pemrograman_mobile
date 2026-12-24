@@ -137,7 +137,7 @@ class Product {
   final int costPrice;
   final String unit;
   double stock;
-  final bool favorite;
+  bool favorite;
   final bool bulk;
   final double min;
 }
@@ -1274,7 +1274,7 @@ class _KulakanShellState extends State<KulakanShell> {
             children: [
               Expanded(child: _outline('+ Tambah produk', _addProduct)),
               const SizedBox(width: 10),
-              Expanded(child: _outline('Masuk / keluar', _adjustStock)),
+              Expanded(child: _outline('Masuk / keluar', () => _adjustStock())),
             ],
           ),
         ),
@@ -1331,18 +1331,38 @@ class _KulakanShellState extends State<KulakanShell> {
                     '${money(p.price)}/${p.unit} · ${p.bulk ? 'Curah' : 'Kemasan'}${p.favorite ? ' · Favorit' : ''}',
                     style: const TextStyle(color: muted),
                   ),
-                  trailing: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.end,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(
-                        '${p.stock} ${p.unit}',
-                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            '${p.stock} ${p.unit}',
+                            style: const TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          Text(
+                            p.stock <= p.min ? 'Menipis' : 'Cukup',
+                            style: TextStyle(
+                              color: p.stock <= p.min
+                                  ? Colors.deepOrange
+                                  : muted,
+                            ),
+                          ),
+                        ],
                       ),
-                      Text(
-                        p.stock <= p.min ? 'Menipis' : 'Cukup',
-                        style: TextStyle(
-                          color: p.stock <= p.min ? Colors.deepOrange : muted,
+                      const SizedBox(width: 8),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(20),
+                        onTap: () => _adjustStock(p),
+                        child: const Padding(
+                          padding: EdgeInsets.all(8),
+                          child: Icon(
+                            Icons.arrow_forward_ios,
+                            size: 17,
+                            color: ink,
+                          ),
                         ),
                       ),
                     ],
@@ -1452,15 +1472,29 @@ class _KulakanShellState extends State<KulakanShell> {
       '${d.phone} · Jatuh tempo ${d.due}',
       style: const TextStyle(color: muted),
     ),
-    trailing: Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      crossAxisAlignment: CrossAxisAlignment.end,
+    trailing: Row(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          money(d.balance),
-          style: const TextStyle(fontWeight: FontWeight.bold),
+        Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Text(
+              money(d.balance),
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Text(d.due, style: const TextStyle(color: muted)),
+          ],
         ),
-        Text(d.due, style: const TextStyle(color: muted)),
+        const SizedBox(width: 8),
+        InkWell(
+          borderRadius: BorderRadius.circular(20),
+          onTap: onTap,
+          child: const Padding(
+            padding: EdgeInsets.all(8),
+            child: Icon(Icons.arrow_forward_ios, size: 17, color: ink),
+          ),
+        ),
       ],
     ),
   );
@@ -2179,121 +2213,32 @@ class _KulakanShellState extends State<KulakanShell> {
     return code;
   }
 
-  Future<void> _adjustStock() async {
+  Future<void> _adjustStock([Product? initialProduct]) async {
     if (products.isEmpty) {
       _message('Tambahkan produk terlebih dahulu sebelum mengubah stok.');
       return;
     }
-    Product selected = products.first;
-    final amount = TextEditingController(text: '10');
-    final mode = ValueNotifier<bool>(true);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Stok masuk / keluar'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            DropdownButtonFormField<Product>(
-              value: selected,
-              items: products
-                  .map(
-                    (p) => DropdownMenuItem(
-                      value: p,
-                      child: Text(p.name + ' (' + p.unit + ')'),
-                    ),
-                  )
-                  .toList(),
-              onChanged: (v) {
-                if (v != null) selected = v;
-              },
-            ),
-            TextField(
-              controller: amount,
-              keyboardType: const TextInputType.numberWithOptions(
-                decimal: true,
-              ),
-              decoration: InputDecoration(
-                labelText: 'Jumlah stok (' + selected.unit + ')',
-              ),
-            ),
-            ValueListenableBuilder<bool>(
-              valueListenable: mode,
-              builder: (_, v, __) => SwitchListTile(
-                title: Text(v ? 'Stok masuk' : 'Stok keluar'),
-                value: v,
-                onChanged: (x) => mode.value = x,
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Batal'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Simpan'),
-          ),
-        ],
+    final route = MaterialPageRoute<Map<String, dynamic>>(
+      builder: (_) => StockMovementPage(
+        api: widget.auth.api,
+        products: products,
+        initialProduct: initialProduct,
+        formatMoney: money,
       ),
     );
-    if (ok != true) {
-      amount.dispose();
-      mode.dispose();
-      return;
-    }
-    final quantity = double.tryParse(amount.text.trim().replaceAll(',', '.'));
-    if (quantity == null ||
-        quantity <= 0 ||
-        (!selected.bulk && quantity % 1 != 0)) {
-      _message(
-        selected.bulk
-            ? 'Masukkan jumlah stok yang valid.'
-            : 'Stok kemasan harus berupa bilangan bulat.',
-      );
-      amount.dispose();
-      mode.dispose();
-      return;
-    }
-    if (selected.id == null) {
-      _message('Produk ini belum tersinkron dengan server.');
-      amount.dispose();
-      mode.dispose();
-      return;
-    }
-    if (!mode.value && quantity > selected.stock) {
-      _message('Stok tidak cukup untuk dikurangi.');
-      amount.dispose();
-      mode.dispose();
-      return;
-    }
-    try {
-      final result = await widget.auth.api.createStockMovement(
-        productId: selected.id!,
-        type: mode.value ? 'masuk' : 'keluar',
-        quantity: quantity,
-        reason: mode.value
-            ? 'Penambahan stok manual'
-            : 'Pengurangan stok manual',
-      );
-      final updatedProduct = result['produk'] as Map<String, dynamic>;
-      if (!mounted) return;
-      setState(() {
-        selected.stock = (updatedProduct['stok'] as num).toDouble();
-        _operationalDataLoaded = false;
-      });
-      await _loadOperationalData();
-      _message(
-        mode.value ? 'Stok berhasil ditambahkan.' : 'Stok berhasil dikurangi.',
-      );
-    } catch (error) {
-      _message('Gagal mengubah stok: $error');
-    } finally {
-      amount.dispose();
-      mode.dispose();
-    }
+    final result = await Navigator.of(context)
+        .push<Map<String, dynamic>>(route);
+    await route.completed;
+    if (result == null || !mounted) return;
+    final selected = result['product'] as Product;
+    final updatedProduct = result['updatedProduct'] as Map<String, dynamic>;
+    setState(() {
+      selected.stock = (updatedProduct['stok'] as num).toDouble();
+      _operationalDataLoaded = false;
+    });
+    await _loadOperationalData();
+    final isIn = result['type'] == 'masuk';
+    _message(isIn ? 'Stok berhasil ditambahkan.' : 'Stok berhasil dikurangi.');
   }
 
   Future<void> _newDebt() async {
@@ -2452,84 +2397,17 @@ class _KulakanShellState extends State<KulakanShell> {
       if (!mounted) return;
       final details = results[0] as Map<String, dynamic>;
       final payments = results[1] as List<Map<String, dynamic>>;
-      final action = await showModalBottomSheet<String>(
-        context: context,
-        isScrollControlled: true,
-        builder: (sheetContext) => Padding(
-          padding: const EdgeInsets.all(24),
-          child: SafeArea(
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    d.name,
-                    style: const TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  Text(d.phone, style: const TextStyle(color: muted)),
-                  const SizedBox(height: 16),
-                  Text(
-                    'Total utang ${money((details['nominal'] as num?) ?? 0)}',
-                  ),
-                  Text(
-                    'Sudah dibayar ${money((details['paid_total'] as num?) ?? 0)}',
-                  ),
-                  Text(
-                    'Sisa utang ${money((details['sisa'] as num?) ?? d.balance)}',
-                  ),
-                  Text('Jatuh tempo ${details['jatuh_tempo'] ?? d.due}'),
-                  if (payments.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    const Text(
-                      'Riwayat pembayaran',
-                      style: TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                    ...payments.map(
-                      (payment) => ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(money((payment['nominal'] as num?) ?? 0)),
-                        subtitle: Text(
-                          '${payment['tanggal_bayar'] ?? 'Tanggal tidak tersedia'} · ${payment['sumber'] ?? 'pembayaran'}',
-                        ),
-                      ),
-                    ),
-                  ] else
-                    const Padding(
-                      padding: EdgeInsets.only(top: 16),
-                      child: Text('Belum ada pembayaran tercatat.'),
-                    ),
-                  if (d.customerId != null) ...[
-                    const SizedBox(height: 8),
-                    OutlinedButton(
-                      onPressed: () => Navigator.pop(sheetContext, 'customer'),
-                      child: const Text('Detail pelanggan'),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  _primary(
-                    'Catat cicilan',
-                    () => Navigator.pop(sheetContext, 'installment'),
-                  ),
-                  const SizedBox(height: 10),
-                  const OutlinedButton(
-                    onPressed: null,
-                    child: Text('Pengingat otomatis belum tersedia'),
-                  ),
-                ],
-              ),
-            ),
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => DebtDetailPage(
+            debt: d,
+            details: details,
+            payments: payments,
+            formatMoney: money,
+            onInstallment: () => _addInstallment(d),
           ),
         ),
       );
-      if (action == 'installment' && mounted) {
-        await _addInstallment(d);
-      } else if (action == 'customer' && mounted && d.customerId != null) {
-        await _customerDetails(d.customerId!);
-      }
     } catch (error) {
       if (mounted) _message('Gagal memuat detail tagihan: $error');
     }
@@ -2729,76 +2607,128 @@ class _KulakanShellState extends State<KulakanShell> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (sheetContext) => Padding(
-        padding: const EdgeInsets.all(24),
-        child: SafeArea(
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  p.name,
-                  style: const TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                Text(
-                  '${money(p.price)} per ${p.unit} · Stok ${p.stock} ${p.unit}',
-                ),
-                const SizedBox(height: 18),
-                const Text(
-                  'Riwayat pergerakan stok',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
-                if (movementError != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Text(
-                      'Gagal memuat riwayat stok: $movementError',
-                      style: const TextStyle(color: Color(0xFFB3261E)),
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (sheetContext, setSheetState) {
+          var savingFavorite = false;
+          Future<void> toggleFavorite(bool value) async {
+            if (p.id == null) {
+              _message('Produk ini belum tersinkron dengan server.');
+              return;
+            }
+            setSheetState(() => savingFavorite = true);
+            try {
+              final details = await widget.auth.api.getProduct(p.id!);
+              await widget.auth.api.updateProduct(
+                id: p.id!,
+                version: details['version'] as int,
+                name: details['nama_produk'] as String,
+                salePrice: (details['harga_jual'] as num).round(),
+                costPrice: (details['harga_modal'] as num).round(),
+                unit: details['satuan'] as String,
+                kind: details['jenis_barang'] as String,
+                lowStockLimit: (details['batas_stok_menipis'] as num)
+                    .toDouble(),
+                barcode: details['barcode'] as String?,
+                favorite: value,
+              );
+              if (!mounted) return;
+              setState(() => p.favorite = value);
+              setSheetState(() => savingFavorite = false);
+              _message(
+                value
+                    ? 'Produk dijadikan favorit kasir.'
+                    : 'Produk dihapus dari favorit kasir.',
+              );
+            } catch (error) {
+              setSheetState(() => savingFavorite = false);
+              _message('Gagal menyimpan favorit: $error');
+            }
+          }
+
+          return Padding(
+            padding: const EdgeInsets.all(24),
+            child: SafeArea(
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      p.name,
+                      style: const TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
-                  )
-                else if (movements.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.only(top: 8),
-                    child: Text('Belum ada pergerakan stok tercatat.'),
-                  )
-                else
-                  ...movements.map(
-                    (movement) => ListTile(
+                    Text(
+                      '${money(p.price)} per ${p.unit} · Stok ${p.stock} ${p.unit}',
+                    ),
+                    CheckboxListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: Text(
-                        '${movement['tipe'] == 'masuk' ? 'Stok masuk' : 'Stok keluar'} · ${movement['jumlah'] ?? 0} ${p.unit}',
-                      ),
-                      subtitle: Text(
-                        '${movement['tanggal'] ?? 'Tanggal tidak tersedia'} · ${movement['alasan_sumber'] ?? movement['sumber'] ?? 'Perubahan stok'}',
+                      value: p.favorite,
+                      onChanged: savingFavorite
+                          ? null
+                          : (value) => toggleFavorite(value ?? false),
+                      controlAffinity: ListTileControlAffinity.leading,
+                      title: const Text(
+                        'Jadikan favorit kasir',
+                        style: TextStyle(fontWeight: FontWeight.w600),
                       ),
                     ),
-                  ),
-                const SizedBox(height: 12),
-                _primary('Ubah stok', () {
-                  Navigator.pop(sheetContext);
-                  _adjustStock();
-                }),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  onPressed: () {
-                    Navigator.pop(sheetContext);
-                    _confirmRemoveProduct(p);
-                  },
-                  icon: const Icon(Icons.delete_outline),
-                  label: const Text('Hapus produk dari daftar'),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(double.infinity, 48),
-                    foregroundColor: const Color(0xFFB3261E),
-                  ),
+                    const SizedBox(height: 18),
+                    const Text(
+                      'Riwayat pergerakan stok',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    if (movementError != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text(
+                          'Gagal memuat riwayat stok: $movementError',
+                          style: const TextStyle(color: Color(0xFFB3261E)),
+                        ),
+                      )
+                    else if (movements.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 8),
+                        child: Text('Belum ada pergerakan stok tercatat.'),
+                      )
+                    else
+                      ...movements.map(
+                        (movement) => ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            '${movement['tipe'] == 'masuk' ? 'Stok masuk' : 'Stok keluar'} · ${movement['jumlah'] ?? 0} ${p.unit}',
+                          ),
+                          subtitle: Text(
+                            '${movement['tanggal'] ?? 'Tanggal tidak tersedia'} · ${movement['alasan_sumber'] ?? movement['sumber'] ?? 'Perubahan stok'}',
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 12),
+                    _primary('Ubah stok', () {
+                      Navigator.pop(sheetContext);
+                      _adjustStock(p);
+                    }),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.pop(sheetContext);
+                        _confirmRemoveProduct(p);
+                      },
+                      icon: const Icon(Icons.delete_outline),
+                      label: const Text('Hapus produk dari daftar'),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(double.infinity, 48),
+                        foregroundColor: const Color(0xFFB3261E),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -3886,6 +3816,267 @@ class _NotificationSettingsPageState extends State<NotificationSettingsPage> {
   );
 }
 
+class StockMovementPage extends StatefulWidget {
+  const StockMovementPage({
+    super.key,
+    required this.api,
+    required this.products,
+    required this.formatMoney,
+    this.initialProduct,
+  });
+
+  final ApiClient api;
+  final List<Product> products;
+  final String Function(num) formatMoney;
+  final Product? initialProduct;
+
+  @override
+  State<StockMovementPage> createState() => _StockMovementPageState();
+}
+
+class _StockMovementPageState extends State<StockMovementPage> {
+  late Product _selected;
+  final _quantity = TextEditingController(text: '10');
+  final _reason = TextEditingController();
+  bool _isIn = true;
+  bool _saving = false;
+  bool _savingFavorite = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = widget.initialProduct ?? widget.products.first;
+  }
+
+  @override
+  void dispose() {
+    _quantity.dispose();
+    _reason.dispose();
+    super.dispose();
+  }
+
+  Future<void> _toggleFavorite(bool value) async {
+    if (_selected.id == null) {
+      setState(() => _error = 'Produk ini belum tersinkron dengan server.');
+      return;
+    }
+    setState(() {
+      _savingFavorite = true;
+      _error = null;
+    });
+    try {
+      final details = await widget.api.getProduct(_selected.id!);
+      await widget.api.updateProduct(
+        id: _selected.id!,
+        version: details['version'] as int,
+        name: details['nama_produk'] as String,
+        salePrice: (details['harga_jual'] as num).round(),
+        costPrice: (details['harga_modal'] as num).round(),
+        unit: details['satuan'] as String,
+        kind: details['jenis_barang'] as String,
+        lowStockLimit: (details['batas_stok_menipis'] as num).toDouble(),
+        barcode: details['barcode'] as String?,
+        favorite: value,
+      );
+      if (!mounted) return;
+      setState(() => _selected.favorite = value);
+    } catch (error) {
+      if (mounted) setState(() => _error = 'Gagal menyimpan favorit: $error');
+    } finally {
+      if (mounted) setState(() => _savingFavorite = false);
+    }
+  }
+
+  Future<void> _save() async {
+    final quantity = double.tryParse(
+      _quantity.text.trim().replaceAll(',', '.'),
+    );
+    if (quantity == null ||
+        quantity <= 0 ||
+        (!_selected.bulk && quantity % 1 != 0)) {
+      setState(() {
+        _error = _selected.bulk
+            ? 'Masukkan jumlah stok yang valid.'
+            : 'Stok kemasan harus berupa bilangan bulat.';
+      });
+      return;
+    }
+
+    if (_selected.id == null) {
+      setState(() {
+        _error = 'Produk ini belum tersinkron dengan server.';
+      });
+      return;
+    }
+    if (!_isIn && quantity > _selected.stock) {
+      setState(() => _error = 'Stok tidak cukup untuk dikurangi.');
+      return;
+    }
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final result = await widget.api.createStockMovement(
+        productId: _selected.id!,
+        type: _isIn ? 'masuk' : 'keluar',
+        quantity: quantity,
+        reason: _reason.text.trim().isEmpty
+            ? (_isIn ? 'Penambahan stok manual' : 'Pengurangan stok manual')
+            : _reason.text.trim(),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(<String, dynamic>{
+        'product': _selected,
+        'updatedProduct': result['produk'] as Map<String, dynamic>,
+        'type': _isIn ? 'masuk' : 'keluar',
+      });
+    } catch (error) {
+      if (mounted) setState(() => _error = 'Gagal mengubah stok: $error');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back),
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        title: const Text('Stok masuk & keluar'),
+        centerTitle: true,
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              DropdownButtonFormField<Product>(
+                initialValue: _selected,
+                decoration: const InputDecoration(
+                  labelText: 'Produk',
+                  border: OutlineInputBorder(),
+                ),
+                items: widget.products
+                    .map((p) => DropdownMenuItem(value: p, child: Text(p.name)))
+                    .toList(),
+                onChanged: (value) {
+                  if (value != null) {
+                    setState(() {
+                      _selected = value;
+                      _error = null;
+                    });
+                  }
+                },
+              ),
+              const SizedBox(height: 16),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: _selected.favorite,
+                onChanged: _savingFavorite
+                    ? null
+                    : (value) => _toggleFavorite(value ?? false),
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text(
+                  'Jadikan favorit kasir',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              const SizedBox(height: 8),
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment<bool>(value: true, label: Text('Stok masuk')),
+                  ButtonSegment<bool>(value: false, label: Text('Stok keluar')),
+                ],
+                selected: {_isIn},
+                onSelectionChanged: (values) {
+                  setState(() {
+                    _isIn = values.first;
+                    _error = null;
+                  });
+                },
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _quantity,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+                decoration: InputDecoration(
+                  labelText: _isIn ? 'Jumlah masuk' : 'Jumlah keluar',
+                  hintText: 'Masukkan jumlah',
+                  border: const OutlineInputBorder(),
+                  suffixText: _selected.unit,
+                ),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: _reason,
+                decoration: const InputDecoration(
+                  labelText: 'Alasan / sumber',
+                  hintText: 'Contoh: Pembelian dari supplier',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: soft,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('Stok saat ini', style: TextStyle(color: muted)),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${_selected.stock} ${_selected.unit}',
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 12),
+                Text(_error!, style: const TextStyle(color: Color(0xFFB3261E))),
+              ],
+              const SizedBox(height: 20),
+              FilledButton(
+                onPressed: _saving ? null : _save,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(double.infinity, 48),
+                  backgroundColor: ink,
+                ),
+                child: _saving
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : Text(_isIn ? 'Simpan stok masuk' : 'Simpan stok keluar'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class ProductCreatePage extends StatefulWidget {
   const ProductCreatePage({
     super.key,
@@ -4609,6 +4800,131 @@ class _QuantityEditPageState extends State<QuantityEditPage> {
   );
 }
 
+class DebtDetailPage extends StatelessWidget {
+  const DebtDetailPage({
+    super.key,
+    required this.debt,
+    required this.details,
+    required this.payments,
+    required this.formatMoney,
+    required this.onInstallment,
+  });
+
+  final Debt debt;
+  final Map<String, dynamic> details;
+  final List<Map<String, dynamic>> payments;
+  final String Function(num) formatMoney;
+  final VoidCallback onInstallment;
+
+  @override
+  Widget build(BuildContext context) {
+    final remaining = (details['sisa'] as num?)?.toInt() ?? debt.balance;
+    final nominal = (details['nominal'] as num?)?.toInt() ?? 0;
+    final paid = (details['paid_total'] as num?)?.toInt() ?? 0;
+
+    return Scaffold(
+      appBar: AppBar(
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back),
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        title: const Text('Detail pelanggan'),
+        centerTitle: true,
+      ),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            Text(
+              debt.name,
+              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            Text(debt.phone, style: const TextStyle(color: muted)),
+            const SizedBox(height: 16),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: soft,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Sisa utang', style: TextStyle(color: muted)),
+                  const SizedBox(height: 4),
+                  Text(
+                    formatMoney(remaining),
+                    style: const TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(child: Text('Total\n${formatMoney(nominal)}')),
+                      Expanded(
+                        child: Text('Sudah dibayar\n${formatMoney(paid)}'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    'Jatuh tempo ${details['jatuh_tempo'] ?? debt.due}',
+                    style: const TextStyle(color: muted),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 20),
+            FilledButton(
+              onPressed: remaining > 0
+                  ? () {
+                      Navigator.of(context).pop();
+                      onInstallment();
+                    }
+                  : null,
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(double.infinity, 48),
+                backgroundColor: ink,
+              ),
+              child: const Text('Catat cicilan'),
+            ),
+            const SizedBox(height: 20),
+            const Text(
+              'Riwayat cicilan & pelunasan',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            if (payments.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text('Belum ada pembayaran tercatat.'),
+              )
+            else
+              ...payments.map(
+                (payment) => Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    title: Text(
+                      formatMoney((payment['nominal'] as num?) ?? 0),
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      '${payment['tanggal_bayar'] ?? 'Tanggal tidak tersedia'} · ${payment['sumber'] ?? 'pembayaran'}',
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class InstallmentPaymentPage extends StatefulWidget {
   const InstallmentPaymentPage({
     super.key,
@@ -4666,9 +4982,7 @@ class _InstallmentPaymentPageState extends State<InstallmentPaymentPage> {
           controller: amount,
           autofocus: true,
           keyboardType: TextInputType.number,
-          inputFormatters: [
-            FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
-          ],
+          inputFormatters: [_RupiahInputFormatter()],
           decoration: InputDecoration(
             labelText: 'Jumlah cicilan',
             prefixText: 'Rp',
